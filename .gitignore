@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.npmrc
+runtime/
+!runtime/lavalink/
+!runtime/lavalink/application.yml
+runtime/lavalink/*
+!runtime/lavalink/application.yml
+data/
+logs/
+*.log

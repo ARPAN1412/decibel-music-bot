@@ -1,0 +1,33 @@
+{
+  "name": "decibel-music-bot",
+  "version": "1.0.0",
+  "description": "Advanced Discord Music Bot with Full Interactive Controller, True 24/7 Permanent VC Mode, DAVE E2EE Lavalink v4.3+, and 3-Tier Universal Link Support (Strict E-Drive Isolation)",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "dev": "tsx watch src/index.ts",
+    "bot": "tsx src/index.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node index.js",
+    "start:local": "node scripts/launcher.mjs",
+    "deploy": "tsx scripts/deploy-commands.ts",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "update:ytdlp": "node scripts/setup.mjs --update-ytdlp"
+  },
+  "dependencies": {
+    "discord.js": "^14.29.0",
+    "dotenv": "^18.0.10",
+    "lavalink-client": "^2.11.3",
+    "tsx": "^4.23.18",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.1.0",
+    "typescript": "^5.8.3"
+  }
+}

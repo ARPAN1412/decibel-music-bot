@@ -6,6 +6,7 @@ import { createWarnEmbed } from "../utils/embeds.js";
 import { logger } from "../utils/logger.js";
 import { countHumanListeners } from "../utils/permissions.js";
 import { enqueueMusic } from "./UniversalResolver.js";
+import { pickHealthyNode } from "./LavalinkManager.js";
 import type { DecibelClient } from "../types/bot.js";
 
 export interface Stay247RuntimeStats {
@@ -462,6 +463,11 @@ export class Stay247Manager {
         }
       }
 
+      const healthyNode = pickHealthyNode(this.client);
+      if (!healthyNode) {
+        throw new Error("No ready Lavalink node available yet.");
+      }
+
       const settings = this.client.db.getGuildSettings(cfg.guildId);
       let player = this.client.lavalink.getPlayer(cfg.guildId);
 
@@ -470,12 +476,18 @@ export class Stay247Manager {
           guildId: cfg.guildId,
           voiceChannelId: cfg.voiceChannelId,
           textChannelId: cfg.textChannelId ?? undefined,
+          node: healthyNode,
           selfDeaf: true,
           selfMute: false,
           volume: settings.defaultVolume,
-          instaUpdateFiltersFix: true,
+          instaUpdateFiltersFix: false,
         });
       } else {
+        if (!player.node?.connected || !player.node?.info) {
+          await player.changeNode(healthyNode, false).catch(() => {
+            player!.node = healthyNode;
+          });
+        }
         if (player.voiceChannelId !== cfg.voiceChannelId) {
           await player.changeVoiceState({ voiceChannelId: cfg.voiceChannelId, selfDeaf: true });
         }
@@ -581,6 +593,6 @@ export class Stay247Manager {
   }
 
   private hasUsableLavalinkNode(): boolean {
-    return [...this.client.lavalink.nodeManager.nodes.values()].some((n) => n.connected);
+    return Boolean(pickHealthyNode(this.client));
   }
 }

@@ -86,6 +86,11 @@ export function registerDiscordEvents(client: DecibelClient): void {
         await handleModalInteraction(client, interaction);
       }
     } catch (err) {
+      const apiCode = (err as { code?: number } | undefined)?.code;
+      if (apiCode === 10062 || apiCode === 40060) {
+        logger.warn("Interaction", `Interaction expired or already acknowledged (code ${apiCode})`);
+        return;
+      }
       logger.error("Interaction", "Unhandled interaction error", err);
       const errEmbed = createErrorEmbed(
         `Something went wrong: \`${err instanceof Error ? err.message.slice(0, 180) : "Unexpected error"}\``

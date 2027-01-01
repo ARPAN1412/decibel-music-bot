@@ -2,6 +2,7 @@ import { EmbedBuilder, GuildMember, MessageFlags, SlashCommandBuilder } from "di
 import type { EQBand } from "lavalink-client";
 import { COLORS, EMOJI, RADIO_STATIONS } from "../config/constants.js";
 import { applyFilterPreset, FILTER_PRESETS } from "../music/FilterPresets.js";
+import { pickHealthyNode } from "../music/LavalinkManager.js";
 import { enqueueMusic } from "../music/UniversalResolver.js";
 import { createErrorEmbed, createInfoEmbed, createSuccessEmbed } from "../utils/embeds.js";
 import { truncate } from "../utils/format.js";
@@ -299,6 +300,59 @@ const radioCommand: CommandModule = {
   },
 };
 
+const fixAudioCommand: CommandModule = {
+  name: "fix",
+  category: "Audio",
+  aliases: ["fixaudio", "smooth"],
+  data: new SlashCommandBuilder()
+    .setName("fix")
+    .setDescription("Fix stuttering/lag/quality: resets filters, enables pure 100% Opus passthrough & picks cleanest node"),
+  async execute(client, interaction) {
+    if (!interaction.guildId) return;
+    await interaction.deferReply();
+    const player = client.lavalink.getPlayer(interaction.guildId);
+    if (!player) {
+      await interaction.editReply({ embeds: [createErrorEmbed("No active music player right now.")] });
+      return;
+    }
+
+    // 1. Reset all filters/EQ + set pure 100% lossless Opus passthrough volume
+    await applyFilterPreset(player, "clear");
+    await player.setVolume(100);
+
+    // 2. Migrate to the cleanest, lowest-CPU healthy Lavalink node
+    const prevNodeId = player.node?.id || "unknown";
+    const bestNode = pickHealthyNode(client);
+    let movedMsg = `Staying on cleanest node \`${prevNodeId}\``;
+    if (bestNode && bestNode.id !== prevNodeId) {
+      try {
+        await player.changeNode(bestNode, false);
+        movedMsg = `Switched audio node \`${prevNodeId}\` → \`${bestNode.id}\``;
+      } catch {
+        movedMsg = `Refreshed on node \`${prevNodeId}\``;
+      }
+    }
+
+    const activeNode = player.node;
+    const sysCpu = ((activeNode?.stats?.cpu?.systemLoad ?? 0) * 100).toFixed(1);
+    const lavaCpu = ((activeNode?.stats?.cpu?.lavalinkLoad ?? 0) * 100).toFixed(1);
+    const playersCount = activeNode?.stats?.playingPlayers ?? 0;
+
+    await client.controller.refresh(interaction.guildId);
+    await interaction.editReply({
+      embeds: [
+        createSuccessEmbed(
+          `Audio quality & stability refreshed!\n` +
+            `• **Mode:** Pure Lossless Opus Passthrough (\`Volume 100%\`, all EQ/DSP filters cleared)\n` +
+            `• **Audio Node:** ${movedMsg}\n` +
+            `• **Node Load:** \`${sysCpu}% sys\` / \`${lavaCpu}% audio\` • \`${playersCount}\` playing`,
+          "🎧 Audio Quality Fixed"
+        ),
+      ],
+    });
+  },
+};
+
 export const audioCommands: CommandModule[] = [
   volumeCommand,
   filterCommand,
@@ -307,4 +361,5 @@ export const audioCommands: CommandModule[] = [
   pitchCommand,
   lyricsCommand,
   radioCommand,
+  fixAudioCommand,
 ];

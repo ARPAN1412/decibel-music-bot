@@ -46,10 +46,11 @@ const RADIO_EQ: EQBand[] = [
 export const FILTER_PRESETS: FilterPresetDefinition[] = [
   {
     id: "clear",
-    label: "Off (Reset Filters)",
+    label: "Off (Pure Lossless Audio)",
     emoji: "✨",
-    description: "Clear all active audio filters and restore pure audio",
+    description: "Clear all filters/EQ for pure native Opus passthrough quality",
     apply: async (player) => {
+      await player.filterManager.clearEQ().catch(() => {});
       await player.filterManager.resetFilters();
       player.setData("activePreset", null);
     },

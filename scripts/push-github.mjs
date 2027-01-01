@@ -31,6 +31,10 @@ if (!TOKEN) {
 
 const EXCLUDED_DIRS = new Set(["node_modules", "dist", "data", "logs", ".git"]);
 const EXCLUDED_FILES = new Set([".env", ".npmrc", "decibel-music-bot-clean.zip"]);
+const COMMIT_MESSAGE =
+  process.env.COMMIT_MESSAGE ||
+  process.argv[4] ||
+  "Update Decibel Music Bot (low-load audio nodes, lossless Opus, /fix & Kerit Cloud ready)";
 
 function collectCleanFiles(dir = ROOT, relBase = "") {
   const results = [];
@@ -50,7 +54,14 @@ function collectCleanFiles(dir = ROOT, relBase = "") {
       }
       results.push(...collectCleanFiles(full, rel));
     } else {
-      if (EXCLUDED_FILES.has(entry.name) || entry.name.endsWith(".log") || entry.name.endsWith(".sqlite")) continue;
+      if (
+        EXCLUDED_FILES.has(entry.name) ||
+        entry.name.endsWith(".log") ||
+        entry.name.endsWith(".sqlite") ||
+        entry.name.endsWith(".zip")
+      ) {
+        continue;
+      }
       results.push({ rel, full });
     }
   }
@@ -162,7 +173,7 @@ async function main() {
   const commitRes = await gh(`/repos/${OWNER}/${REPO}/git/commits`, {
     method: "POST",
     body: JSON.stringify({
-      message: "Deploy Decibel Music Bot (Wispbyte + Local E-drive ready)",
+      message: COMMIT_MESSAGE,
       tree: treeRes.data.sha,
       parents: parentSha ? [parentSha] : [],
     }),

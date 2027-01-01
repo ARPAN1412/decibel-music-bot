@@ -1,6 +1,7 @@
 import { GuildMember, MessageFlags, SlashCommandBuilder } from "discord.js";
 import { EMOJI } from "../config/constants.js";
 import { enqueueMusic } from "../music/UniversalResolver.js";
+import { pickHealthyNode } from "../music/LavalinkManager.js";
 import { createErrorEmbed, createInfoEmbed, createSuccessEmbed } from "../utils/embeds.js";
 import { formatDuration, truncate } from "../utils/format.js";
 import { checkUserVoice } from "../utils/permissions.js";
@@ -163,7 +164,7 @@ const playlistCommand: CommandModule = {
       }
 
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const node = [...client.lavalink.nodeManager.nodes.values()].find((n) => n.connected);
+      const node = pickHealthyNode(client);
       if (!node) {
         await interaction.editReply({ embeds: [createErrorEmbed("Audio engine is currently reconnecting.")] });
         return;
@@ -227,12 +228,19 @@ const playlistCommand: CommandModule = {
       let tempCreated = false;
       let player = existingPlayer;
 
+      const healthyNode = pickHealthyNode(client);
+      if (!healthyNode) {
+        await interaction.editReply({ embeds: [createErrorEmbed("Audio engine is currently reconnecting.")] });
+        return;
+      }
+
       if (!player) {
         const vcId = member.voice.channelId || "0";
         player = client.lavalink.createPlayer({
           guildId: interaction.guildId,
           voiceChannelId: vcId,
           textChannelId: interaction.channelId,
+          node: healthyNode,
         });
         tempCreated = true;
       }

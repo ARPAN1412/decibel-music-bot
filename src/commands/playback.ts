@@ -9,6 +9,7 @@ import {
 import type { SearchPlatform } from "lavalink-client";
 import { COLORS, EMOJI } from "../config/constants.js";
 import { enqueueMusic } from "../music/UniversalResolver.js";
+import { pickHealthyNode } from "../music/LavalinkManager.js";
 import {
   createAddedTrackEmbed,
   createErrorEmbed,
@@ -20,6 +21,8 @@ import {
 import { formatDuration, isValidHttpUrl, parseTimeToMs, truncate } from "../utils/format.js";
 import { checkUserVoice, countHumanListeners, hasDjPrivileges, voteSkipManager } from "../utils/permissions.js";
 import type { CommandModule, DecibelClient } from "../types/bot.js";
+
+const lastAutocompleteByUser = new Map<string, number>();
 
 const playCommand: CommandModule = {
   name: "play",
@@ -50,18 +53,30 @@ const playCommand: CommandModule = {
     ),
   async autocomplete(client, interaction) {
     const focused = interaction.options.getFocused().trim();
-    if (!focused || focused.length < 2 || isValidHttpUrl(focused)) {
+    // Skip short queries or URLs so autocomplete never floods low-CPU cloud containers
+    if (!focused || focused.length < 4 || isValidHttpUrl(focused)) {
       await interaction.respond([]).catch(() => {});
       return;
     }
+    const now = Date.now();
+    const last = lastAutocompleteByUser.get(interaction.user.id) || 0;
+    if (now - last < 2000) {
+      await interaction.respond([]).catch(() => {});
+      return;
+    }
+    lastAutocompleteByUser.set(interaction.user.id, now);
     try {
-      const node = [...client.lavalink.nodeManager.nodes.values()].find((n) => n.connected);
+      const node = pickHealthyNode(client);
       if (!node) {
         await interaction.respond([]).catch(() => {});
         return;
       }
-      const res = await node.search({ query: focused, source: "ytmsearch" }, interaction.user, false);
-      const tracks = (res?.tracks || []).slice(0, 8);
+      // Enforce a strict 1.5s budget so autocomplete never delays a follow-up /play command
+      const res = await Promise.race([
+        node.search({ query: focused, source: "ytmsearch" }, interaction.user, false),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+      const tracks = (res?.tracks || []).slice(0, 6);
       const choices = tracks
         .filter((t) => t.info?.title && t.info?.uri)
         .map((t) => ({
@@ -75,18 +90,20 @@ const playCommand: CommandModule = {
   },
   async execute(client, interaction) {
     if (!interaction.guildId || !interaction.guild) return;
+    // Defer IMMEDIATELY as the very first async call so Discord's 3-second ACK deadline NEVER expires!
+    await interaction.deferReply();
+
     const member = interaction.member as GuildMember;
     const player = client.lavalink.getPlayer(interaction.guildId);
     const vcCheck = checkUserVoice(member, player, Boolean(player));
     if (!vcCheck.ok) {
-      await interaction.reply({ embeds: [createErrorEmbed(vcCheck.reason!)], flags: MessageFlags.Ephemeral });
+      await interaction.editReply({ embeds: [createErrorEmbed(vcCheck.reason!)] });
       return;
     }
 
     const query = interaction.options.getString("query", true);
     const source = (interaction.options.getString("source") || undefined) as SearchPlatform | undefined;
 
-    await interaction.deferReply();
     const outcome = await enqueueMusic(client, {
       guildId: interaction.guildId,
       voiceChannelId: vcCheck.voiceChannel!.id,
@@ -183,14 +200,14 @@ const playNextCommand: CommandModule = {
     .addStringOption((opt) => opt.setName("query").setDescription("Song name or URL").setRequired(true)),
   async execute(client, interaction) {
     if (!interaction.guildId) return;
+    await interaction.deferReply();
     const member = interaction.member as GuildMember;
     const player = client.lavalink.getPlayer(interaction.guildId);
     const vcCheck = checkUserVoice(member, player, Boolean(player));
     if (!vcCheck.ok) {
-      await interaction.reply({ embeds: [createErrorEmbed(vcCheck.reason!)], flags: MessageFlags.Ephemeral });
+      await interaction.editReply({ embeds: [createErrorEmbed(vcCheck.reason!)] });
       return;
     }
-    await interaction.deferReply();
     const outcome = await enqueueMusic(client, {
       guildId: interaction.guildId,
       voiceChannelId: vcCheck.voiceChannel!.id,
@@ -222,15 +239,15 @@ const playFileCommand: CommandModule = {
     .addAttachmentOption((opt) => opt.setName("file").setDescription("Audio or video attachment").setRequired(true)),
   async execute(client, interaction) {
     if (!interaction.guildId) return;
+    await interaction.deferReply();
     const member = interaction.member as GuildMember;
     const player = client.lavalink.getPlayer(interaction.guildId);
     const vcCheck = checkUserVoice(member, player, Boolean(player));
     if (!vcCheck.ok) {
-      await interaction.reply({ embeds: [createErrorEmbed(vcCheck.reason!)], flags: MessageFlags.Ephemeral });
+      await interaction.editReply({ embeds: [createErrorEmbed(vcCheck.reason!)] });
       return;
     }
     const file = interaction.options.getAttachment("file", true);
-    await interaction.deferReply();
     const outcome = await enqueueMusic(client, {
       guildId: interaction.guildId,
       voiceChannelId: vcCheck.voiceChannel!.id,

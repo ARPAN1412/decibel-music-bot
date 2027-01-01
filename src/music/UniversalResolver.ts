@@ -5,6 +5,7 @@ import { env, PATHS } from "../config/env.js";
 import { isValidHttpUrl } from "../utils/format.js";
 import { logger } from "../utils/logger.js";
 import { MetadataScraper } from "./MetadataScraper.js";
+import { isNodeOverloaded, pickHealthyNode } from "./LavalinkManager.js";
 import type { StreamProxyServer } from "./StreamProxyServer.js";
 import type { DecibelClient, TrackRequesterData } from "../types/bot.js";
 
@@ -257,8 +258,8 @@ export class UniversalResolver {
         });
         if (resolvedFirst) {
           tracks.push(resolvedFirst);
-          continue;
         }
+        continue;
       }
 
       // Queue remaining playlist tracks lazily via safe YouTube Music / YouTube search (NOT spotify URI!)
@@ -577,22 +578,40 @@ export async function enqueueMusic(client: DecibelClient, opts: EnqueueOptions):
   const settings = client.db.getGuildSettings(opts.guildId);
   const stay247 = client.db.get247Config(opts.guildId);
 
+  const healthyNode = pickHealthyNode(client);
+  if (!healthyNode) {
+    return {
+      ok: false,
+      message: "Audio engine is still connecting to Lavalink nodes — please try again in a few seconds!",
+    };
+  }
+
   let player = client.lavalink.getPlayer(opts.guildId);
   if (!player) {
     player = client.lavalink.createPlayer({
       guildId: opts.guildId,
       voiceChannelId: opts.voiceChannelId,
       textChannelId: opts.textChannelId,
+      node: healthyNode,
       selfDeaf: true,
       selfMute: false,
       volume: settings.defaultVolume,
-      instaUpdateFiltersFix: true,
+      instaUpdateFiltersFix: false,
     });
     if (settings.autoplayDefault) {
       player.setData("autoplay", true);
     }
   } else {
     player.textChannelId = opts.textChannelId;
+    // Migrate immediately if current node is unready OR overloaded (when idle)!
+    const nodeBroken = !player.node?.connected || !player.node?.info;
+    const idleOnBusyNode = !player.playing && !player.paused && isNodeOverloaded(player.node) && healthyNode.id !== player.node?.id;
+    if (nodeBroken || idleOnBusyNode) {
+      logger.info("UniversalResolver", `Switching player ${opts.guildId} from ${player.node?.id} -> cleaner node ${healthyNode.id}`);
+      await player.changeNode(healthyNode, false).catch(() => {
+        player!.node = healthyNode;
+      });
+    }
   }
 
   // Cancel any pending non-24/7 idle disconnect timer

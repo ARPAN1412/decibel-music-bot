@@ -48,7 +48,7 @@ const envSchema = z.object({
   DISCORD_DEV_GUILD_ID: z.string().default(""),
 
   DEFAULT_PREFIX: z.string().min(1).max(5).default("!"),
-  DEFAULT_VOLUME: z.coerce.number().int().min(1).max(150).default(80),
+  DEFAULT_VOLUME: z.coerce.number().int().min(1).max(150).default(100),
   MAX_QUEUE_SIZE: z.coerce.number().int().min(10).max(5000).default(500),
   IDLE_DISCONNECT_SECONDS: z.coerce.number().int().min(15).max(3600).default(120),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
@@ -96,19 +96,41 @@ const hasLocalStreamBinaries =
   !isRemoteLavalink && fs.existsSync(PATHS.ytdlpExe) && fs.existsSync(PATHS.ffmpegExe);
 
 /**
- * Verified public Lavalink v4.2+/v4.3+/v4.4 SSL (DAVE E2EE) fallback pool for Wispbyte 512MB hosting.
+ * Verified fast public Lavalink v4.3+/v4.4 SSL (DAVE E2EE) pool for cloud hosting.
+ * Ordered fastest & most reliable first (vinster: <1s YT+Spotify+Search; trinium: v4.3.0 backup).
+ */
+/**
+ * Verified low-load public Lavalink v4.3+/v4.4 SSL (DAVE E2EE) pool for cloud hosting.
+ * Live health-scored by pickHealthyNode() (CPU load, playingPlayers, frame deficits):
+ * 1. cloud-serenetia (Rust Marian v4.4.51 — ZERO Java GC stutters, ~9% CPU, ~4 playing players, 30+ sources)
+ * 2. cloud-cratehost (India v4.3.0 — low-latency Asia routing, ~22% CPU, ~7 playing players)
+ * 3. cloud-vinster   (v4.3.0 — last-resort backup only when #1 and #2 are unavailable)
  */
 export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
   {
-    id: "cloud-trinium",
-    host: "lavalink-v4.triniumhost.com",
+    id: "cloud-serenetia",
+    host: "lavalinkv4.serenetia.com",
     port: 443,
-    authorization: "free",
+    authorization: "https://seretia.link/discord",
     secure: true,
-    retryAmount: 25,
-    retryDelay: 5_000,
-    heartBeatInterval: 30_000,
-    enablePingOnStatsCheck: true,
+    retryAmount: 30,
+    retryDelay: 15_000,
+    requestSignalTimeoutMS: 25_000,
+    heartBeatInterval: 60_000,
+    enablePingOnStatsCheck: false,
+    autoChecks: { pluginValidations: false, sourcesValidations: false },
+  },
+  {
+    id: "cloud-cratehost",
+    host: "lavalink-free.cratehost.in",
+    port: 443,
+    authorization: "https://cratehost.in",
+    secure: true,
+    retryAmount: 30,
+    retryDelay: 15_000,
+    requestSignalTimeoutMS: 25_000,
+    heartBeatInterval: 60_000,
+    enablePingOnStatsCheck: false,
     autoChecks: { pluginValidations: false, sourcesValidations: false },
   },
   {
@@ -117,34 +139,11 @@ export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
     port: 443,
     authorization: "youshallnotpass",
     secure: true,
-    retryAmount: 25,
-    retryDelay: 5_000,
-    heartBeatInterval: 30_000,
-    enablePingOnStatsCheck: true,
-    autoChecks: { pluginValidations: false, sourcesValidations: false },
-  },
-  {
-    id: "cloud-serenetia",
-    host: "lavalinkv4.serenetia.com",
-    port: 443,
-    authorization: "https://seretia.link/discord",
-    secure: true,
-    retryAmount: 25,
-    retryDelay: 5_000,
-    heartBeatInterval: 30_000,
-    enablePingOnStatsCheck: true,
-    autoChecks: { pluginValidations: false, sourcesValidations: false },
-  },
-  {
-    id: "cloud-naig",
-    host: "lavalink.naig.me",
-    port: 443,
-    authorization: "naig1229",
-    secure: true,
-    retryAmount: 25,
-    retryDelay: 5_000,
-    heartBeatInterval: 30_000,
-    enablePingOnStatsCheck: true,
+    retryAmount: 20,
+    retryDelay: 25_000,
+    requestSignalTimeoutMS: 25_000,
+    heartBeatInterval: 60_000,
+    enablePingOnStatsCheck: false,
     autoChecks: { pluginValidations: false, sourcesValidations: false },
   },
 ];

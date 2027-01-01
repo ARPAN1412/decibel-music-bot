@@ -434,8 +434,9 @@ const statsCommand: CommandModule = {
   async execute(client, interaction) {
     await interaction.deferReply();
     const allNodes = [...client.lavalink.nodeManager.nodes.values()];
-    const connectedNodes = allNodes.filter((n) => n.connected);
-    const node = connectedNodes[0] || allNodes[0];
+    const connectedNodes = allNodes.filter((n) => n.connected && Boolean(n.info));
+    const guildPlayer = interaction.guildId ? client.lavalink.getPlayer(interaction.guildId) : null;
+    const node = guildPlayer?.node || connectedNodes[0] || allNodes[0];
     const memMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
     const activePlayers = client.lavalink.players.size;
     const active247 = client.db.getAllEnabled247Configs().length;
@@ -451,7 +452,14 @@ const statsCommand: CommandModule = {
     }
 
     const nodeInfo = node?.info;
-    const plugins = nodeInfo?.plugins?.map((p) => `${p.name} v${p.version}`).join(", ") || "Loaded";
+    const nodeSummary = allNodes
+      .map((n) => {
+        const ok = n.connected && Boolean(n.info);
+        const sys = ((n.stats?.cpu?.systemLoad ?? 0) * 100).toFixed(0);
+        const pl = n.stats?.playingPlayers ?? 0;
+        return `${ok ? "🟢" : "🔴"} \`${n.id}\` (${sys}% CPU, ${pl} playing)`;
+      })
+      .join("\n");
 
     const embed = new EmbedBuilder()
       .setColor(COLORS.PRIMARY)
@@ -463,15 +471,15 @@ const statsCommand: CommandModule = {
         { name: "Active Players", value: `\`${activePlayers}\``, inline: true },
         { name: "24/7 Locked VCs", value: `\`${active247}\``, inline: true },
         {
-          name: "Lavalink Engine",
-          value: connectedNodes.length > 0
-            ? `🟢 ${connectedNodes.length}/${allNodes.length} online (v${nodeInfo?.version?.semver || "4.3+"} DAVE)`
+          name: "Active Audio Engine",
+          value: node?.connected
+            ? `🟢 \`${node.id}\` (v${nodeInfo?.version?.semver || "4.3+"} DAVE)`
             : "🔴 Reconnecting",
           inline: true,
         },
         { name: "Audio Extractor", value: `\`${ytdlpVer}\``, inline: true },
         { name: "DB Engine", value: `\`${client.db.engine}\``, inline: true },
-        { name: "Loaded Lavalink Plugins", value: `\`${plugins.slice(0, 950)}\``, inline: false }
+        { name: "Audio Nodes Health", value: nodeSummary || "None", inline: false }
       )
       .setTimestamp();
 

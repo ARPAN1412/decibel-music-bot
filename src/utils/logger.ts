@@ -51,11 +51,11 @@ class Logger {
       console.log(colorLine);
     }
 
-    try {
+    // On Windows local, append asynchronously (never block the event loop with appendFileSync!).
+    // On Linux cloud containers (e.g. Pella/Wispbyte), stdout is already captured by the host panel.
+    if (process.platform === "win32") {
       const logFile = path.join(PATHS.logsDir, `bot-${dateStamp}.log`);
-      fs.appendFileSync(logFile, `${plainLine}\n`, "utf8");
-    } catch {
-      // Never crash the bot if log write fails
+      fs.promises.appendFile(logFile, `${plainLine}\n`, "utf8").catch(() => {});
     }
   }
 

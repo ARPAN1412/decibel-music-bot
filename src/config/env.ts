@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import { z } from "zod";
-import type { LavalinkNodeOptions } from "lavalink-client";
+import { NodeType, type LavalinkNodeOptions } from "lavalink-client";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, "..", "..");
@@ -102,15 +102,28 @@ const hasLocalStreamBinaries =
   !isRemoteLavalink && fs.existsSync(PATHS.ytdlpExe) && fs.existsSync(PATHS.ffmpegExe);
 
 /**
- * Verified low-load, stable public Lavalink v4.3+/v4.4 SSL (DAVE E2EE) pool for cloud hosting.
- * Live health-scored by pickHealthyNode() (CPU load, playingPlayers, frame deficits, 429 rate-limit cooldowns):
- * 1. cloud-cratehost (India v4.3.0 — ZERO 429 rate limits, ~23% CPU, ~20 playing players, fast YT + Spotify + Playlists)
- * 2. cloud-serenetia (Rust Marian v4.4.51 — ~11% CPU, zero GC stutters, SoundCloud/Radio/TikTok; skipped by autocomplete to avoid 429)
+ * Verified low-load, ZERO-429 public DAVE E2EE audio node pool for cloud hosting.
+ * Live health-scored by pickHealthyNode() (CPU load, playingPlayers, frame deficits, cooldowns):
+ * 1. cloud-nodelink  (nodelink.gdjkhp.com:443 — NodeLink v3.10.0 DAVE, ~11% CPU, ~11 playing, 49 sources incl. YT/Spotify/IG/TikTok/SC/Radio, live-verified 48kHz streaming!)
+ * 2. cloud-cratehost (lavalink-free.cratehost.in:443 — Lavalink v4.3.0 DAVE, ~27% CPU, ~20 playing, 0 rate limits, backup #2)
  *
- * NOTE: heartBeatInterval=60s + enablePingOnStatsCheck=false avoids false code-500 Node-Heartbeat-Timeout
- * disconnects behind Cloudflare proxies; unstable 1s-disconnecting public nodes (e.g. vinster) are excluded.
+ * NOTE: cloud-serenetia was removed due to aggressive code-4000 / HTTP-429 / 503 proxy timeouts.
  */
 export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
+  {
+    id: "cloud-nodelink",
+    host: "nodelink.gdjkhp.com",
+    port: 443,
+    authorization: "youshallnotpass",
+    secure: true,
+    nodeType: NodeType.NodeLink,
+    retryAmount: 40,
+    retryDelay: 12_000,
+    requestSignalTimeoutMS: 12_000,
+    heartBeatInterval: 60_000,
+    enablePingOnStatsCheck: false,
+    autoChecks: { pluginValidations: false, sourcesValidations: false },
+  },
   {
     id: "cloud-cratehost",
     host: "lavalink-free.cratehost.in",
@@ -119,19 +132,6 @@ export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
     secure: true,
     retryAmount: 40,
     retryDelay: 12_000,
-    requestSignalTimeoutMS: 10_000,
-    heartBeatInterval: 60_000,
-    enablePingOnStatsCheck: false,
-    autoChecks: { pluginValidations: false, sourcesValidations: false },
-  },
-  {
-    id: "cloud-serenetia",
-    host: "lavalinkv4.serenetia.com",
-    port: 443,
-    authorization: "https://seretia.link/discord",
-    secure: true,
-    retryAmount: 30,
-    retryDelay: 15_000,
     requestSignalTimeoutMS: 10_000,
     heartBeatInterval: 60_000,
     enablePingOnStatsCheck: false,

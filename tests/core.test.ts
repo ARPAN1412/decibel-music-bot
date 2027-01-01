@@ -9,6 +9,7 @@ import {
   computeNodeLoadScore,
   isNodeRateLimited,
   markNodeRateLimited,
+  resolveTrackFreshOnNode,
   switchPlayerNodeSafe,
 } from "../src/music/LavalinkManager.js";
 import { classifyInput, normalizeQueryInput, UniversalResolver } from "../src/music/UniversalResolver.js";
@@ -378,4 +379,50 @@ test("Primary Cratehost stays preferred over Marian (lavalinkLoad=0) and switchP
   assert.equal(fakePlayer.node.id, "cloud-cratehost");
   assert.equal(voiceSynced, true);
   assert.ok(elapsed < 4000, `switchPlayerNodeSafe should cap hung DELETE at ~1.5s, took ${elapsed}ms`);
+});
+
+test("resolveTrackFreshOnNode skips failed 0s track IDs and picks an alternate working stream instead of looping", async () => {
+  const brokenTrack: any = {
+    encoded: "BROKEN_BLOB",
+    info: {
+      identifier: "8BiLurrzFRw",
+      uri: "https://www.youtube.com/watch?v=8BiLurrzFRw",
+      title: "Night Changes",
+      author: "One Direction",
+      sourceName: "youtube",
+    },
+  };
+  const workingTrack: any = {
+    encoded: "WORKING_BLOB",
+    info: {
+      identifier: "syFZfO_wfMQ",
+      uri: "https://www.youtube.com/watch?v=syFZfO_wfMQ",
+      title: "One Direction - Night Changes",
+      author: "One Direction",
+      sourceName: "youtube",
+    },
+  };
+
+  const searchedSources: string[] = [];
+  const fakeNode: any = {
+    id: "cloud-cratehost",
+    connected: true,
+    sessionId: "sess-c",
+    info: { sourceManagers: ["youtube", "spotify"] },
+    async search(q: { query: string; source?: string }) {
+      searchedSources.push(q.source || "url");
+      return { loadType: "search", tracks: [brokenTrack, workingTrack] };
+    },
+  };
+
+  const fresh = await resolveTrackFreshOnNode(
+    fakeNode,
+    brokenTrack,
+    { id: "1", username: "tester" },
+    { excludeIds: new Set(["8BiLurrzFRw", brokenTrack.info.uri]), skipDirectUrl: true, preferAltYoutube: true }
+  );
+
+  assert.ok(fresh, "Should find an alternate working track");
+  assert.equal(fresh.info.identifier, "syFZfO_wfMQ");
+  assert.equal(searchedSources[0], "ytsearch");
 });

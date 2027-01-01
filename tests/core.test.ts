@@ -12,6 +12,8 @@ import {
 } from "../src/music/LavalinkManager.js";
 import { classifyInput, normalizeQueryInput, UniversalResolver } from "../src/music/UniversalResolver.js";
 import { StreamProxyServer } from "../src/music/StreamProxyServer.js";
+import { getCachedDnsAddresses, installResilientDns, prewarmAndKeepAliveNetwork, stopNetworkKeepAlive } from "../src/utils/network.js";
+import { HealthHttpServer } from "../src/utils/healthServer.js";
 import {
   detectSourceBadge,
   formatDuration,
@@ -293,4 +295,35 @@ test("Rate-limited (HTTP 429) Lavalink nodes are immediately cooled down and fai
   assert.equal(isNodeRateLimited("node-ok"), true);
   clearNodeRateLimit("node-429");
   clearNodeRateLimit("node-ok");
+});
+
+test("Resilient DNS cache resolves and caches discord.com with IPv4 addresses", async () => {
+  installResilientDns();
+  try {
+    await prewarmAndKeepAliveNetwork(["lavalink-free.cratehost.in"]);
+    const discordAddrs = getCachedDnsAddresses("discord.com");
+    assert.ok(discordAddrs && discordAddrs.length > 0, "discord.com should be cached");
+    assert.equal(discordAddrs[0].family, 4);
+  } finally {
+    stopNetworkKeepAlive();
+  }
+});
+
+test("HealthHttpServer responds 200 OK on /health and HEAD / without exposing secrets", async () => {
+  const srv = new HealthHttpServer();
+  const port = await srv.start(() => null, 0);
+  assert.ok(port > 0);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { status: string; service: string; discordReady: boolean };
+    assert.equal(body.status, "ok");
+    assert.equal(body.service, "decibel-music-bot");
+    assert.equal(body.discordReady, false);
+
+    const head = await fetch(`http://127.0.0.1:${port}/`, { method: "HEAD" });
+    assert.equal(head.status, 200);
+  } finally {
+    await srv.stop();
+  }
 });

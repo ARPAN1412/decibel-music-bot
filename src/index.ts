@@ -1,5 +1,9 @@
+import { installResilientDns, prewarmAndKeepAliveNetwork, stopNetworkKeepAlive } from "./utils/network.js";
+// Install IPv4-first cached DNS + Cloudflare DoH fallback BEFORE Discord/Lavalink initialize!
+installResilientDns();
+
 import { Client, Collection, GatewayIntentBits, Partials } from "discord.js";
-import { assertBotCredentials, env, PATHS } from "./config/env.js";
+import { assertBotCredentials, env, PATHS, resolveLavalinkNodes } from "./config/env.js";
 import { DecibelDatabase } from "./database/db.js";
 import { StreamProxyServer } from "./music/StreamProxyServer.js";
 import { UniversalResolver } from "./music/UniversalResolver.js";
@@ -9,12 +13,18 @@ import { ControllerManager } from "./music/ControllerManager.js";
 import { LyricsService } from "./music/LyricsService.js";
 import { loadCommandsOnClient } from "./commands/index.js";
 import { registerDiscordEvents } from "./events/registerEvents.js";
+import { HealthHttpServer } from "./utils/healthServer.js";
 import { logger } from "./utils/logger.js";
 import type { DecibelClient } from "./types/bot.js";
 
 async function bootstrap(): Promise<void> {
   logger.info("Bootstrap", `Starting Decibel Music Bot strictly inside ${PATHS.root}`);
   assertBotCredentials();
+
+  let activeClient: DecibelClient | null = null;
+  const healthServer = new HealthHttpServer();
+  // Bind Render/cloud PORT immediately so platform health checks succeed before Discord login completes
+  await healthServer.start(() => activeClient);
 
   const client = new Client({
     intents: [
@@ -24,16 +34,42 @@ async function bootstrap(): Promise<void> {
       GatewayIntentBits.MessageContent,
     ],
     partials: [Partials.Channel, Partials.Message],
+    rest: {
+      timeout: 15_000,
+      retries: 3,
+    },
   }) as DecibelClient;
 
   client.startedAt = Date.now();
   client.idleTimers = new Map();
   client.commands = new Collection();
   client.aliases = new Collection();
+  activeClient = client;
 
-  // Core services (strictly E-drive locally, /home/container on Wispbyte)
+  // Core services (strictly E-drive locally, /home/container or Render container on cloud)
   client.db = new DecibelDatabase(PATHS.dbFile);
   logger.info("Database", `Storage engine initialized: ${client.db.engine}`);
+
+  // Seed env-backed 24/7 voice session if configured (survives ephemeral cloud container restarts!)
+  if (env.STAY_247_GUILD_ID && env.STAY_247_VOICE_CHANNEL_ID) {
+    const existing247 = client.db.get247Config(env.STAY_247_GUILD_ID);
+    if (!existing247 || !existing247.enabled) {
+      client.db.upsert247Config({
+        guildId: env.STAY_247_GUILD_ID,
+        enabled: true,
+        voiceChannelId: env.STAY_247_VOICE_CHANNEL_ID,
+        textChannelId: env.STAY_247_TEXT_CHANNEL_ID || null,
+        idleMode: env.STAY_247_IDLE_MODE,
+        radioStation: "lofi",
+        pauseWhenEmpty: false,
+        lockChannel: true,
+        autoRejoin: true,
+        updatedBy: "env-seed",
+        updatedAt: Date.now(),
+      });
+      logger.info("Stay247", `Seeded env-backed 24/7 VC ${env.STAY_247_VOICE_CHANNEL_ID} for guild ${env.STAY_247_GUILD_ID}`);
+    }
+  }
 
   client.streamProxy = new StreamProxyServer();
   if (env.hasLocalStreamBinaries) {
@@ -41,6 +77,10 @@ async function bootstrap(): Promise<void> {
   } else {
     logger.info("StreamProxy", "Remote/Cloud Lavalink mode active — using multi-source remote Lavalink nodes");
   }
+
+  // Pre-warm resilient DNS cache + keep Discord HTTPS pool warm on cloud containers
+  const lavalinkHosts = resolveLavalinkNodes().map((n) => n.host);
+  await prewarmAndKeepAliveNetwork(lavalinkHosts).catch(() => {});
 
   client.resolver = new UniversalResolver(client.streamProxy);
   client.lyrics = new LyricsService();
@@ -58,6 +98,8 @@ async function bootstrap(): Promise<void> {
     logger.info("Shutdown", `Received ${signal} — shutting down Decibel cleanly...`);
     try {
       client.stay247.stop();
+      stopNetworkKeepAlive();
+      await healthServer.stop();
       client.controller.stopAll();
       for (const timer of client.idleTimers.values()) clearTimeout(timer);
       client.idleTimers.clear();

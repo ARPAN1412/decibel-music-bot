@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: decibel-music-bot
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "24"
+      - key: LAVALINK_MODE
+        value: remote
+      - key: DEFAULT_PREFIX
+        value: "!"
+      - key: DEFAULT_VOLUME
+        value: "100"
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: DISCORD_CLIENT_ID
+        sync: false
+      - key: STAY_247_GUILD_ID
+        sync: false
+      - key: STAY_247_VOICE_CHANNEL_ID
+        sync: false
+      - key: STAY_247_TEXT_CHANNEL_ID
+        sync: false

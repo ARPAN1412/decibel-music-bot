@@ -21,6 +21,16 @@ export function registerDiscordEvents(client: DecibelClient): void {
     });
   });
 
+  client.on(Events.ShardError, (err, shardId) => {
+    logger.warn("Discord", `Shard ${shardId} websocket error: ${err.message}`);
+  });
+  client.on(Events.ShardReconnecting, (shardId) => {
+    logger.warn("Discord", `Shard ${shardId} reconnecting to Discord Gateway...`);
+  });
+  client.on(Events.ShardResume, (shardId, replayed) => {
+    logger.info("Discord", `Shard ${shardId} resumed (replayed ${replayed} events)`);
+  });
+
   client.once(Events.ClientReady, async (readyClient) => {
     logger.info("Discord", `Logged in as ${readyClient.user.tag} (${readyClient.user.id}) in ${readyClient.guilds.cache.size} server(s)`);
 

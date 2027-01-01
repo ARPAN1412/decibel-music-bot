@@ -77,6 +77,12 @@ const envSchema = z.object({
   APPLE_MUSIC_MEDIA_TOKEN: z.string().default(""),
   DEEZER_ARL: z.string().default(""),
   DEEZER_MASTER_KEY: z.string().default(""),
+
+  // Optional env-backed 24/7 Permanent VC seed (survives ephemeral cloud disks like Render!)
+  STAY_247_GUILD_ID: z.string().default(""),
+  STAY_247_VOICE_CHANNEL_ID: z.string().default(""),
+  STAY_247_TEXT_CHANNEL_ID: z.string().default(""),
+  STAY_247_IDLE_MODE: z.enum(["silent", "autoplay", "radio"]).default("silent"),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -96,11 +102,13 @@ const hasLocalStreamBinaries =
   !isRemoteLavalink && fs.existsSync(PATHS.ytdlpExe) && fs.existsSync(PATHS.ffmpegExe);
 
 /**
- * Verified low-load public Lavalink v4.3+/v4.4 SSL (DAVE E2EE) pool for cloud hosting.
+ * Verified low-load, stable public Lavalink v4.3+/v4.4 SSL (DAVE E2EE) pool for cloud hosting.
  * Live health-scored by pickHealthyNode() (CPU load, playingPlayers, frame deficits, 429 rate-limit cooldowns):
  * 1. cloud-cratehost (India v4.3.0 — ZERO 429 rate limits, ~23% CPU, ~20 playing players, fast YT + Spotify + Playlists)
  * 2. cloud-serenetia (Rust Marian v4.4.51 — ~11% CPU, zero GC stutters, SoundCloud/Radio/TikTok; skipped by autocomplete to avoid 429)
- * 3. cloud-vinster   (v4.3.0 — ZERO 429 rate limits, all 8/8 sources incl. SoundCloud/Deezer/Radio; last-resort backup #3)
+ *
+ * NOTE: heartBeatInterval=60s + enablePingOnStatsCheck=false avoids false code-500 Node-Heartbeat-Timeout
+ * disconnects behind Cloudflare proxies; unstable 1s-disconnecting public nodes (e.g. vinster) are excluded.
  */
 export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
   {
@@ -110,10 +118,10 @@ export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
     authorization: "https://cratehost.in",
     secure: true,
     retryAmount: 40,
-    retryDelay: 10_000,
+    retryDelay: 12_000,
     requestSignalTimeoutMS: 20_000,
-    heartBeatInterval: 25_000,
-    enablePingOnStatsCheck: true,
+    heartBeatInterval: 60_000,
+    enablePingOnStatsCheck: false,
     autoChecks: { pluginValidations: false, sourcesValidations: false },
   },
   {
@@ -125,21 +133,8 @@ export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
     retryAmount: 30,
     retryDelay: 15_000,
     requestSignalTimeoutMS: 20_000,
-    heartBeatInterval: 25_000,
-    enablePingOnStatsCheck: true,
-    autoChecks: { pluginValidations: false, sourcesValidations: false },
-  },
-  {
-    id: "cloud-vinster",
-    host: "freelavalinkvinster.in",
-    port: 443,
-    authorization: "youshallnotpass",
-    secure: true,
-    retryAmount: 20,
-    retryDelay: 30_000,
-    requestSignalTimeoutMS: 20_000,
-    heartBeatInterval: 10_000,
-    enablePingOnStatsCheck: true,
+    heartBeatInterval: 60_000,
+    enablePingOnStatsCheck: false,
     autoChecks: { pluginValidations: false, sourcesValidations: false },
   },
 ];

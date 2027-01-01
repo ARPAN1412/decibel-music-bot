@@ -513,19 +513,25 @@ export class Stay247Manager {
 
       logger.info("Stay247", `Connected & locked 24/7 VC ${cfg.voiceChannelId} in guild ${cfg.guildId} (${reason})`);
 
-      // If a track was actively playing before an unexpected VC drop, resume it from where it left off!
+      // If a track was actively playing OR tracks are waiting in the queue after an unexpected VC drop, resume/start immediately!
       if (
         (reason === "kicked_or_disconnected" || reason === "watchdog" || reason === "node_reconnect") &&
-        player.queue.current &&
         !player.playing &&
         !player.paused
       ) {
-        const cur = player.queue.current;
-        const resumePos = !cur.info.isStream && cur.info.isSeekable ? Math.max(0, player.position || 0) : 0;
-        logger.info("Stay247", `Resuming interrupted track "${cur.info.title}" at ${Math.round(resumePos / 1000)}s after ${reason}`);
-        await Promise.resolve(
-          player.play({ clientTrack: cur, ...(resumePos > 0 ? { position: resumePos } : {}), noReplace: false })
-        ).catch((err: unknown) => logger.warn("Stay247", "Failed resuming interrupted track after rejoin", err));
+        if (player.queue.current) {
+          const cur = player.queue.current;
+          const resumePos = !cur.info.isStream && cur.info.isSeekable ? Math.max(0, player.position || 0) : 0;
+          logger.info("Stay247", `Resuming interrupted track "${cur.info.title}" at ${Math.round(resumePos / 1000)}s after ${reason}`);
+          await Promise.resolve(
+            player.play({ clientTrack: cur, ...(resumePos > 0 ? { position: resumePos } : {}), noReplace: false })
+          ).catch((err: unknown) => logger.warn("Stay247", "Failed resuming interrupted track after rejoin", err));
+        } else if (player.queue.tracks.length > 0) {
+          logger.info("Stay247", `Starting ${player.queue.tracks.length} queued track(s) after ${reason}`);
+          await Promise.resolve(player.play()).catch((err: unknown) =>
+            logger.warn("Stay247", "Failed starting queued tracks after rejoin", err)
+          );
+        }
       }
 
       // On startup/reconnect, if idle radio mode is configured and nothing is playing, resume radio

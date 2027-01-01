@@ -71,9 +71,9 @@ const playCommand: CommandModule = {
         await interaction.respond([]).catch(() => {});
         return;
       }
-      // Enforce a strict 1.5s budget so autocomplete never delays a follow-up /play command
+      // Enforce a strict 1.5s budget so autocomplete never delays a follow-up /play command (ytsearch is ~735ms on Cratehost!)
       const res = await Promise.race([
-        node.search({ query: focused, source: "ytmsearch" }, interaction.user, false),
+        node.search({ query: focused, source: "ytsearch" }, interaction.user, false),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
       ]);
       if (res && !res.loadType) {

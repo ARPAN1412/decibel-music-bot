@@ -11,8 +11,15 @@ import type { DecibelClient, TrackRequesterData } from "../types/bot.js";
  */
 const nodeCooldownUntil = new Map<string, number>();
 
-/** Nodes with tight per-IP search rate limits — never burn their quota on /play autocomplete. */
-const AUTOCOMPLETE_AVOID_NODES = new Set<string>(["cloud-serenetia"]);
+/** Nodes with slow YouTube search (prefer Cratehost for ytsearch/ytmsearch, then play direct YT URL on NodeLink in <500ms!). */
+const SLOW_YT_SEARCH_NODES = new Set<string>(["cloud-nodelink"]);
+
+export function isSlowYoutubeSearchNode(nodeId: string | null | undefined): boolean {
+  return Boolean(nodeId && SLOW_YT_SEARCH_NODES.has(nodeId));
+}
+
+/** Nodes with tight per-IP search rate limits or slow ytsearch — never burn /play autocomplete on them. */
+const AUTOCOMPLETE_AVOID_NODES = new Set<string>(["cloud-serenetia", "cloud-nodelink"]);
 
 export function markNodeRateLimited(nodeId: string, cooldownMs = 180_000): void {
   const until = Date.now() + cooldownMs;
@@ -200,14 +207,21 @@ export async function switchPlayerNodeSafe(player: Player, targetNode: LavalinkN
 
 /**
  * Freshly resolves a track directly on a specific Lavalink/NodeLink node so its `encoded` payload is 100%
- * native to that node's plugins. Supports `excludeIds` & `skipDirectUrl` so a broken video/stream ID
- * that failed at 0s is NEVER re-played in a loop — it automatically picks a different working video/source!
+ * native to that node's plugins.
+ * - Uses fast YouTube search node (e.g. cloud-cratehost, ~735ms) when the target node has slow ytsearch (e.g. cloud-nodelink),
+ *   then loads the direct YouTube URL natively onto `node` (~200-400ms) for instant 48kHz streaming!
+ * - Supports `excludeIds` & `skipDirectUrl` so a broken video/Spotify URI is NEVER re-played in a loop.
  */
 export async function resolveTrackFreshOnNode(
   node: LavalinkNode,
   track: Track | UnresolvedTrack,
   requester: TrackRequesterData,
-  opts?: { excludeIds?: Set<string>; skipDirectUrl?: boolean; preferAltYoutube?: boolean }
+  opts?: {
+    excludeIds?: Set<string>;
+    skipDirectUrl?: boolean;
+    preferAltYoutube?: boolean;
+    allNodes?: LavalinkNode[];
+  }
 ): Promise<Track | null> {
   if (!isNodeVoiceReady(node)) return null;
   const userData = (track.userData as Record<string, unknown> | undefined) || {};
@@ -222,7 +236,7 @@ export async function resolveTrackFreshOnNode(
     return Boolean((id && excludeIds.has(id)) || (uri && excludeIds.has(uri)));
   };
 
-  // 1. Try direct URL first (ONLY when migrating to a different node or refreshing a mid-song drop — NEVER re-play a 0s-broken URL on the same node!)
+  // 1. Try direct playable URL first (NEVER for mirrored Spotify/Apple/Deezer/Tidal URLs when skipDirectUrl=true!)
   if (!opts?.skipDirectUrl) {
     const urlsToTry = [
       ...new Set(
@@ -253,22 +267,54 @@ export async function resolveTrackFreshOnNode(
     }
   }
 
-  // 2. Search by clean title + artist across supported sources, picking the FIRST non-excluded playable match!
+  // 2. Search by clean title + artist across fast sources, picking the FIRST non-excluded playable match!
   const rawTitle = track.info?.title || "";
   if (!rawTitle) return null;
   const cleanAuthor =
-    track.info?.author && !/unknown|topic|vevo|spotify|applemusic/i.test(track.info.author) ? track.info.author : "";
+    track.info?.author && !/unknown|topic|vevo|spotify|applemusic|deezer|tidal/i.test(track.info.author)
+      ? track.info.author
+      : "";
   const cleanTitle = rawTitle
     .replace(/\((?:official|music|lyric|audio|video|hd|hq|4k)[^)]*\)/gi, "")
     .replace(/\[(?:official|music|lyric|audio|video|hd|hq|4k)[^\]]*\]/gi, "")
     .trim();
   const searchQ = cleanAuthor ? `${cleanTitle} ${cleanAuthor}`.trim() : cleanTitle;
-  const enabledSources = node.info?.sourceManagers || [];
 
-  // When a ytmsearch Topic track or Spotify mirror failed at 0s, prefer standard `ytsearch` (Official Video) FIRST!
-  const searchOrder: ReadonlyArray<"ytsearch" | "ytmsearch" | "dzsearch" | "scsearch" | "jssearch"> = opts?.preferAltYoutube
-    ? ["ytsearch", "ytmsearch", "dzsearch", "scsearch", "jssearch"]
-    : ["ytmsearch", "ytsearch", "dzsearch", "scsearch", "jssearch"];
+  // Fast cross-node YouTube lookup: if target node has slow ytsearch (e.g. NodeLink ~8s),
+  // search YouTube via a fast search node (e.g. Cratehost ~735ms) and load the direct YT URL onto `node` (~250ms)!
+  const fastYtSearchNode =
+    isSlowYoutubeSearchNode(node.id) && opts?.allNodes
+      ? opts.allNodes.find((n) => n.id !== node.id && isNodeVoiceReady(n) && !isSlowYoutubeSearchNode(n.id) && !isNodeRateLimited(n.id))
+      : null;
+
+  if (fastYtSearchNode) {
+    for (const ytSrc of (opts?.preferAltYoutube ? (["ytsearch", "ytmsearch"] as const) : (["ytsearch", "ytmsearch"] as const))) {
+      try {
+        const sr = await fastYtSearchNode.search({ query: searchQ, source: ytSrc }, requester, false);
+        const picked = (sr?.tracks || []).find(
+          (t) => Boolean(t.info?.uri && /^https?:\/\//i.test(t.info.uri)) && !isExcluded(t)
+        );
+        if (picked?.info?.uri) {
+          const directRes = await node.search({ query: picked.info.uri }, requester, false);
+          const directMatch = directRes?.tracks?.[0];
+          if (directMatch && "encoded" in directMatch && directMatch.encoded) {
+            return directMatch as Track;
+          }
+        }
+      } catch {
+        // continue to local node search
+      }
+    }
+  }
+
+  const enabledSources = node.info?.sourceManagers || [];
+  // On slow-YT-search nodes (NodeLink), try blazing-fast scsearch (~327ms) before slow ytsearch/dzsearch!
+  const searchOrder: ReadonlyArray<"ytsearch" | "ytmsearch" | "scsearch" | "jssearch" | "dzsearch"> =
+    isSlowYoutubeSearchNode(node.id)
+      ? ["scsearch", "ytsearch", "ytmsearch", "jssearch"]
+      : opts?.preferAltYoutube
+        ? ["ytsearch", "ytmsearch", "scsearch", "jssearch", "dzsearch"]
+        : ["ytsearch", "ytmsearch", "scsearch", "jssearch", "dzsearch"];
 
   for (const src of searchOrder) {
     if ((src === "ytmsearch" || src === "ytsearch") && enabledSources.length > 0 && !enabledSources.includes("youtube")) continue;
@@ -382,8 +428,48 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
 
   // ===================== PLAYER EVENTS =====================
 
+  // Tracks last confirmed trackStart timestamp per guild so our queue-advancement watchdog
+  // can detect silent autoSkip stalls even when lavalink-client leaves `player.playing = true`.
+  const lastTrackStartAt = new Map<string, number>();
+
+  /**
+   * When lavalink-client emits TrackExceptionEvent / TrackStuckEvent, it ALSO shifts the next queued
+   * song into `player.queue.current` ~1ms later via `TrackEndEvent(loadFailed)` / `trackStuck`.
+   * Before recovery calls `player.play({ clientTrack: fresh })` (which overwrites `player.queue.current`),
+   * preserve any displaced queued song at index 0 of `player.queue.tracks` so queued songs are NEVER lost!
+   */
+  const preserveDisplacedQueuedTrack = async (player: Player, failedTrack: Track | UnresolvedTrack): Promise<void> => {
+    const displaced = player.queue.current;
+    if (!displaced) return;
+    const sameId = Boolean(
+      displaced.info?.identifier &&
+        failedTrack.info?.identifier &&
+        displaced.info.identifier === failedTrack.info.identifier
+    );
+    const sameTitle = Boolean(
+      displaced.info?.title &&
+        failedTrack.info?.title &&
+        displaced.info.title.toLowerCase() === failedTrack.info.title.toLowerCase()
+    );
+    if (sameId || sameTitle) return;
+
+    const alreadyQueued = player.queue.tracks.some(
+      (t) =>
+        t === displaced ||
+        (Boolean(t.info?.identifier) && t.info.identifier === displaced.info?.identifier)
+    );
+    if (!alreadyQueued) {
+      await player.queue.add(displaced, 0).catch(() => {});
+      logger.info(
+        "Lavalink",
+        `Preserved displaced queued track "${displaced.info?.title}" at head of queue in guild ${player.guildId} during recovery`
+      );
+    }
+  };
+
   manager.on("trackStart", async (player, track) => {
     if (!track) return;
+    lastTrackStartAt.set(player.guildId, Date.now());
     voteSkipManager.clear(player.guildId);
 
     const req = track.requester as TrackRequesterData | undefined;
@@ -473,11 +559,11 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
     }
 
     // 2. Cloud / Render mode:
-    //    - If failed mid-song (>5s), refresh stream on same clean node first, then failover to alternate node at exact timestamp!
-    //    - If failed at 0s, NEVER replay the exact same broken track ID on the same node: try alternate node first,
-    //      or search for a DIFFERENT working video/source ID (skipDirectUrl + excludeIds)!
+    //    - NEVER ping-pong back to a node that already failed this track (`failedNodes`)!
+    //    - NEVER reload virtual mirrored URIs (spotify/applemusic/deezer/tidal) when they fail — resolve a REAL YouTube/SoundCloud stream directly!
+    //    - If failed mid-song (>5s), refresh stream at exact timestamp; if failed at 0s, blacklist the failed ID!
     const retryCount = Number(userData.cloudFailoverCount || (userData.cloudFailover ? 1 : 0));
-    if (env.isRemoteLavalink && track?.info?.title && retryCount < 3) {
+    if (env.isRemoteLavalink && track?.info?.title && retryCount < 2) {
       const req = (track.requester as TrackRequesterData | undefined) || {
         id: client.user?.id || "0",
         username: "Auto-Failover",
@@ -496,18 +582,33 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
       if (track.info.identifier) failedIds.add(track.info.identifier);
       if (track.info.uri) failedIds.add(track.info.uri);
 
-      const altNodes = getHealthyNodesOrderedFromManager(client.lavalink, { excludeNodeId: player.node?.id });
+      const failedNodes = new Set<string>(
+        String(userData.failedNodes || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      if (player.node?.id) failedNodes.add(player.node.id);
+
+      const srcLower = (track.info.sourceName || "").toLowerCase();
+      const isMirroredSource = /spotify|applemusic|deezer|tidal|amazonmusic|qobuz/.test(srcLower);
+      const allReadyNodes = getHealthyNodesOrderedFromManager(client.lavalink);
+
+      // If a virtual Spotify/Apple/Deezer track failed, stay on the SAME fast audio node and resolve a direct YouTube/SoundCloud stream FIRST
+      // (avoids needless voice-channel node bouncing!), then try an untried alternate node if needed.
+      const untriedAltNodes = allReadyNodes.filter((n) => n.id !== player.node?.id && !failedNodes.has(n.id));
       const candidateNodes: LavalinkNode[] =
-        resumePos > 0 && isNodeVoiceReady(player.node) && !isNodeRateLimited(player.node.id) && retryCount === 0
-          ? [player.node, ...altNodes]
-          : [...altNodes, ...(isNodeVoiceReady(player.node) ? [player.node] : [])];
+        (isMirroredSource || resumePos > 0) && isNodeVoiceReady(player.node) && !isNodeRateLimited(player.node.id)
+          ? [player.node, ...untriedAltNodes]
+          : [...untriedAltNodes, ...(isNodeVoiceReady(player.node) ? [player.node] : [])];
 
       for (const candidateNode of candidateNodes) {
-        const sameNodeAtZero = candidateNode.id === player.node?.id && resumePos === 0;
+        const skipDirect = isMirroredSource || (candidateNode.id === player.node?.id && resumePos === 0);
         const fresh = await resolveTrackFreshOnNode(candidateNode, track, req, {
-          excludeIds: sameNodeAtZero ? failedIds : undefined,
-          skipDirectUrl: sameNodeAtZero,
-          preferAltYoutube: sameNodeAtZero || retryCount > 0,
+          excludeIds: skipDirect ? failedIds : undefined,
+          skipDirectUrl: skipDirect,
+          preferAltYoutube: true,
+          allNodes: allReadyNodes,
         });
         if (!fresh) continue;
 
@@ -534,9 +635,11 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
           cloudFailover: "1",
           cloudFailoverCount: String(retryCount + 1),
           failedIds: [...failedIds].slice(-8).join(","),
+          failedNodes: [...failedNodes].slice(-4).join(","),
         };
 
         try {
+          await preserveDisplacedQueuedTrack(player, track);
           await player.play({
             clientTrack: fresh,
             ...(resumePos > 0 ? { position: resumePos } : {}),
@@ -553,6 +656,34 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
         }
       }
     }
+
+    // Safety net: if this track couldn't be recovered AND more tracks are waiting in the queue
+    // (including a track already shifted into queue.current by TrackEndEvent), guarantee advancement!
+    const failedAt = Date.now();
+    setTimeout(async () => {
+      try {
+        const livePlayer = client.lavalink.getPlayer(player.guildId);
+        if (!livePlayer || livePlayer.paused) return;
+        if ((lastTrackStartAt.get(player.guildId) ?? 0) >= failedAt) return;
+        const waitingCurrent =
+          livePlayer.queue.current &&
+          livePlayer.queue.current.info?.identifier !== track?.info?.identifier
+            ? livePlayer.queue.current
+            : null;
+        if (waitingCurrent || livePlayer.queue.tracks.length > 0) {
+          logger.info(
+            "Lavalink",
+            `Advancing stalled queue after trackError in guild ${player.guildId} (current=${waitingCurrent?.info?.title || "none"}, queued=${livePlayer.queue.tracks.length})`
+          );
+          if (!waitingCurrent && livePlayer.queue.current) {
+            livePlayer.queue.current = null;
+          }
+          await livePlayer.play({ noReplace: false }).catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    }, 2200).unref();
 
     // Notify channel briefly if not recoverable
     if (player.textChannelId) {
@@ -600,14 +731,14 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
       username: "Auto-Recovery",
     };
 
-    // Prefer an alternate healthy node first, falling back to refreshing on the current node
+    const allReadyNodes = getHealthyNodesOrderedFromManager(client.lavalink);
     const candidates = [
-      ...getHealthyNodesOrderedFromManager(client.lavalink, { excludeNodeId: player.node?.id }),
+      ...allReadyNodes.filter((n) => n.id !== player.node?.id),
       ...(isNodeVoiceReady(player.node) ? [player.node] : []),
     ];
 
     for (const targetNode of candidates) {
-      const fresh = await resolveTrackFreshOnNode(targetNode, stuckTrack, req);
+      const fresh = await resolveTrackFreshOnNode(targetNode, stuckTrack, req, { allNodes: allReadyNodes });
       if (!fresh) continue;
 
       if (targetNode.id !== player.node?.id) {
@@ -626,6 +757,7 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
       };
 
       try {
+        await preserveDisplacedQueuedTrack(player, stuckTrack);
         await player.play({
           clientTrack: fresh,
           ...(resumePos > 0 ? { position: resumePos } : {}),
@@ -637,6 +769,48 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
         logger.warn("Lavalink", `trackStuck recovery play() failed on ${targetNode.id}`, err);
         markNodeRateLimited(targetNode.id, 180_000);
       }
+    }
+  });
+
+  manager.on("trackEnd", (player, _track, payload) => {
+    if (payload.reason === "replaced" || payload.reason === "stopped") return;
+    // Queue advancement safety net: lavalink-client already shifted the next song into `queue.current`
+    // right before emitting `trackEnd` (so `queue.tracks.length` may be 0 even with a waiting next song!).
+    // If no `trackStart` arrives within 3.5s, autoSkip stalled — force-start the next track!
+    if (player.queue.current || player.queue.tracks.length > 0) {
+      const endedAt = Date.now();
+      setTimeout(async () => {
+        try {
+          const livePlayer = client.lavalink.getPlayer(player.guildId);
+          if (!livePlayer || livePlayer.paused) return;
+          if ((lastTrackStartAt.get(player.guildId) ?? 0) >= endedAt) return;
+          if (livePlayer.queue.current || livePlayer.queue.tracks.length > 0) {
+            logger.info(
+              "Lavalink",
+              `Queue safety kick starting next track in guild ${player.guildId} (current=${livePlayer.queue.current?.info?.title || "none"}, queued=${livePlayer.queue.tracks.length})`
+            );
+            await livePlayer.play({ noReplace: false }).catch(async () => {
+              const nextTrack = livePlayer.queue.current || livePlayer.queue.tracks[0];
+              if (nextTrack && livePlayer.node) {
+                const fresh = await resolveTrackFreshOnNode(
+                  livePlayer.node,
+                  nextTrack,
+                  (nextTrack.requester as TrackRequesterData | undefined) || {
+                    id: client.user?.id || "0",
+                    username: "Queue-Recovery",
+                  },
+                  { allNodes: getHealthyNodesOrderedFromManager(client.lavalink) }
+                );
+                if (fresh) {
+                  await livePlayer.play({ clientTrack: fresh, noReplace: false }).catch(() => {});
+                }
+              }
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }, 3500).unref();
     }
   });
 
@@ -743,11 +917,11 @@ async function handleAutoplay(client: DecibelClient, player: Player, lastTrack: 
       }
     }
 
-    // Strategy 2: Search YouTube Music for related artist/track
+    // Strategy 2: Search YouTube via fast multi-node resolver (Cratehost ytsearch + NodeLink hydration)
     if (candidates.length === 0) {
       const seed = `${lastTrack.info.author} ${lastTrack.info.title}`.replace(/\(.*?\)|\[.*?\]/g, "").trim();
-      const searchRes = await player
-        .search({ query: seed, source: "ytmsearch" }, requester, false)
+      const searchRes = await client.resolver
+        .resolve(player, seed, requester, "ytsearch")
         .catch(() => null);
       if (searchRes?.tracks?.length) {
         candidates = searchRes.tracks;

@@ -338,22 +338,22 @@ export class ControllerManager {
 
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
-        .setCustomId(`queue:page:1`)
+        .setCustomId(`queue:first:1`)
         .setEmoji("⏮️")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(page <= 1),
       new ButtonBuilder()
-        .setCustomId(`queue:page:${Math.max(1, page - 1)}`)
+        .setCustomId(`queue:prev:${Math.max(1, page - 1)}`)
         .setEmoji("◀️")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(page <= 1),
       new ButtonBuilder()
-        .setCustomId(`queue:page:${Math.min(totalPages, page + 1)}`)
+        .setCustomId(`queue:next:${Math.min(totalPages, page + 1)}`)
         .setEmoji("▶️")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(page >= totalPages),
       new ButtonBuilder()
-        .setCustomId(`queue:page:${totalPages}`)
+        .setCustomId(`queue:last:${totalPages}`)
         .setEmoji("⏭️")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(page >= totalPages),

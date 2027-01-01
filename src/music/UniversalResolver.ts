@@ -10,6 +10,7 @@ import {
   isNodeOverloaded,
   isNodeRateLimited,
   isNodeVoiceReady,
+  isSlowYoutubeSearchNode,
   markNodeRateLimited,
   pickHealthyNode,
   resolveTrackFreshOnNode,
@@ -178,13 +179,16 @@ export class UniversalResolver {
     const kind = classifyInput(query);
     logger.debug("UniversalResolver", `Resolving [${kind}]: ${query}`);
 
-    // Plain text search -> Multi-Node + Multi-Source Tier 1 search (ytmsearch -> ytsearch -> dzsearch -> scsearch)
+    // Plain text search -> Fast Multi-Node + Multi-Source Tier 1 search!
+    // NOTE: On cloud-nodelink, ytsearch/ytmsearch stalls 7-15s, while cloud-cratehost ytsearch takes ~735ms
+    // and cloud-nodelink loads direct YouTube URLs in ~250ms & streams 48kHz in ~460ms!
     if (kind === "search") {
       const searchOrder: SearchPlatform[] = [];
-      for (const s of [preferredSource || "ytmsearch", "ytmsearch", "ytsearch", "dzsearch", "scsearch"] as SearchPlatform[]) {
+      for (const s of [preferredSource || "ytsearch", "ytsearch", "ytmsearch", "scsearch", "dzsearch"] as SearchPlatform[]) {
         if (!searchOrder.includes(s)) searchOrder.push(s);
       }
-      return await this.resolveAcrossNodes(player, query, requester, searchOrder);
+      const res = await this.resolveAcrossNodes(player, query, requester, searchOrder);
+      return await this.fastHydrateOnActiveNode(player, res, requester);
     }
 
     // Exotic URLs (TikTok, IG, X, Reddit, Bilibili, Mixcloud, etc.)
@@ -199,10 +203,17 @@ export class UniversalResolver {
       return ytdlpRes;
     }
 
-    // LavaSrc platforms (Spotify, Apple Music, Deezer, Tidal, JioSaavn, etc.)
+    // LavaSrc / Mirrored platforms (Spotify, Apple Music, Deezer, Tidal, JioSaavn, etc.)
     if (kind === "lavasrc_mirror") {
       const tier1 = await this.resolveAcrossNodes(player, query, requester);
-      if (tier1.tracks.length > 0) return tier1;
+      if (tier1.tracks.length > 0) {
+        // CRITICAL SPEED & RELIABILITY FIX:
+        // Virtual `src=spotify`/`applemusic`/`deezer`/`tidal` tracks stall 10-16s inside NodeLink/Cratehost
+        // during playback start (or fail with "No playable alternative found").
+        // Immediately resolve track #1 to a REAL direct YouTube/SoundCloud audio stream (~1.1s total!)
+        // and turn remaining mirrored playlist tracks into clean lazy search tracks!
+        return await this.materializeMirroredResult(player, tier1, requester);
+      }
 
       logger.info("UniversalResolver", `Tier 1 LavaSrc failed/empty across nodes for ${query}; trying Tier 2 Zero-Key Mirror`);
       const tier2 = await this.resolveViaZeroKeyMirror(player, query, requester);
@@ -348,10 +359,16 @@ export class UniversalResolver {
     let lastResult: UniversalResolveResult = { loadType: "empty", tierUsed: 1, tracks: [] };
     const failedTransportNodes = new Set<string>();
 
-    // Text search: try primary source across all healthy nodes first, then fallback sources
+    // Text search: order nodes so fast-YT-search nodes (Cratehost ~735ms) run ytsearch/ytmsearch BEFORE
+    // slow-YT-search nodes (NodeLink ~8s), while NodeLink runs scsearch (~327ms) FIRST!
     if (sources && sources.length > 0) {
       for (const src of sources) {
-        for (const node of nodes) {
+        const isYtSearch = src === "ytsearch" || src === "ytmsearch";
+        const orderedForSource = isYtSearch
+          ? [...nodes].sort((a, b) => Number(isSlowYoutubeSearchNode(a.id)) - Number(isSlowYoutubeSearchNode(b.id)))
+          : nodes;
+
+        for (const node of orderedForSource) {
           if (failedTransportNodes.has(node.id)) continue;
           if (!this.nodeSupportsSearchPlatform(node, src)) continue;
 
@@ -381,6 +398,110 @@ export class UniversalResolver {
       `All nodes returned empty/error for URL "${query.slice(0, 100)}" (tried ${nodes.map((n) => n.id).join(", ")})`
     );
     return lastResult;
+  }
+
+  /**
+   * When a search ran on a fast search node (e.g. Cratehost ~735ms) while the active player is on
+   * our ultra-fast primary streaming node (e.g. NodeLink), hydrate the winning YouTube URL natively
+   * onto `player.node` (~200-350ms) so playback starts instantly with ZERO node switching!
+   */
+  private async fastHydrateOnActiveNode(
+    player: Player,
+    res: UniversalResolveResult,
+    requester: TrackRequesterData
+  ): Promise<UniversalResolveResult> {
+    if (
+      res.tracks.length === 0 ||
+      !player.node ||
+      !isNodeVoiceReady(player.node) ||
+      isNodeRateLimited(player.node.id) ||
+      res.resolvedNodeId === player.node.id
+    ) {
+      return res;
+    }
+
+    const first = res.tracks[0];
+    const uri = first?.info?.uri;
+    if (!uri || !/^https?:\/\/(?:www\.|music\.)?(?:youtube\.com|youtu\.be)\//i.test(uri)) {
+      return res;
+    }
+
+    const hydrated = await this.resolveOnSingleNode(player.node, uri, requester);
+    if (hydrated.tracks.length > 0) {
+      const hTrack = hydrated.tracks[0];
+      if (first.info.title) hTrack.info.title = first.info.title;
+      if (first.info.author) hTrack.info.author = first.info.author;
+      if (first.info.artworkUrl) hTrack.info.artworkUrl = first.info.artworkUrl;
+      return {
+        ...res,
+        tracks: [hTrack, ...res.tracks.slice(1)],
+        resolvedNodeId: player.node.id,
+      };
+    }
+
+    return res;
+  }
+
+  /**
+   * Materializes lazy mirrored tracks (Spotify/Apple Music/Deezer/Tidal) into direct playable YouTube/SoundCloud
+   * audio tracks so playback starts in ~1.1s instead of stalling 10-16s inside NodeLink/Cratehost's internal mirror!
+   */
+  private async materializeMirroredResult(
+    player: Player,
+    res: UniversalResolveResult,
+    requester: TrackRequesterData
+  ): Promise<UniversalResolveResult> {
+    const first = res.tracks[0];
+    if (!first) return res;
+    const src = (first.info?.sourceName || "").toLowerCase();
+    const isLazyMirrored = /^(spotify|applemusic|deezer|tidal|amazonmusic|qobuz)$/.test(src);
+    if (!isLazyMirrored) return res;
+
+    const mirroredFirst = await this.searchMirrorTrack(
+      player,
+      first.info.title || "",
+      first.info.author || "",
+      requester,
+      {
+        originalUri: first.info.uri || undefined,
+        displaySource: src,
+        artworkUrl: first.info.artworkUrl ?? null,
+        durationMs: first.info.duration,
+      }
+    );
+
+    if (!mirroredFirst) return res;
+
+    const finalTracks: (Track | UnresolvedTrack)[] = [mirroredFirst];
+
+    // For playlists (e.g. 50-track Spotify playlist), convert remaining mirrored tracks to fast lazy tracks
+    // so each song resolves cleanly via Cratehost ytsearch + NodeLink direct URL right before it plays!
+    if (res.loadType === "playlist" && res.tracks.length > 1) {
+      for (let i = 1; i < res.tracks.length; i++) {
+        const item = res.tracks[i];
+        finalTracks.push(
+          this.createLazySearchTrack(player, {
+            title: item.info.title || "Unknown Track",
+            author: item.info.author || "Unknown Artist",
+            durationMs: item.info.duration || 0,
+            artworkUrl: item.info.artworkUrl ?? null,
+            originalUri: item.info.uri || undefined,
+            displaySource: src,
+            isrc: item.info.isrc ?? null,
+            requester,
+          })
+        );
+      }
+    }
+
+    return {
+      ...res,
+      tracks: finalTracks,
+      resolvedNodeId:
+        ((mirroredFirst.userData as Record<string, unknown> | undefined)?.resolvedNodeId as string | undefined) ||
+        player.node?.id ||
+        res.resolvedNodeId,
+    };
   }
 
   /**
@@ -501,12 +622,13 @@ export class UniversalResolver {
     const searchQuery = cleanAuthor ? `${title} ${cleanAuthor}`.trim() : title.trim();
 
     const res = await this.resolveAcrossNodes(player, searchQuery, requester, [
-      "ytmsearch",
       "ytsearch",
-      "dzsearch",
+      "ytmsearch",
       "scsearch",
+      "dzsearch",
     ]);
-    const match = res.tracks[0];
+    const hydrated = await this.fastHydrateOnActiveNode(player, res, requester);
+    const match = hydrated.tracks[0];
     if (match && "encoded" in match && match.encoded) {
       match.info.title = title || match.info.title;
       if (cleanAuthor) match.info.author = cleanAuthor;
@@ -515,7 +637,7 @@ export class UniversalResolver {
         ...(match.userData || {}),
         ...(meta.originalUri ? { originalUri: meta.originalUri } : {}),
         ...(meta.displaySource ? { displaySource: meta.displaySource } : {}),
-        ...(res.resolvedNodeId ? { resolvedNodeId: res.resolvedNodeId } : {}),
+        ...(hydrated.resolvedNodeId ? { resolvedNodeId: hydrated.resolvedNodeId } : {}),
       };
       return match as Track;
     }
@@ -895,11 +1017,13 @@ export async function enqueueMusic(client: DecibelClient, opts: EnqueueOptions):
   }
 
   let startedImmediately = false;
+  // Start immediately if player is idle OR if queue.current is empty (prevents stale player.playing=true from trapping queued songs!)
+  const shouldStartImmediately = (!player.playing && !player.paused) || !player.queue.current;
   try {
     if (replacingStandbyRadio) {
       await player.skip(0, false);
       startedImmediately = true;
-    } else if (!player.playing && !player.paused) {
+    } else if (shouldStartImmediately) {
       await player.play();
       startedImmediately = true;
     } else {
@@ -933,7 +1057,9 @@ export async function enqueueMusic(client: DecibelClient, opts: EnqueueOptions):
           await player.connect().catch(() => {});
         }
         const freshFirst = firstCandidate
-          ? await resolveTrackFreshOnNode(targetNode, firstCandidate, opts.requester)
+          ? await resolveTrackFreshOnNode(targetNode, firstCandidate, opts.requester, {
+              allNodes: getHealthyNodesOrderedFromManager(client.lavalink),
+            })
           : null;
         if (freshFirst) {
           if (firstCandidate.info?.title) freshFirst.info.title = firstCandidate.info.title;

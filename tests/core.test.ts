@@ -426,3 +426,24 @@ test("resolveTrackFreshOnNode skips failed 0s track IDs and picks an alternate w
   assert.equal(fresh.info.identifier, "syFZfO_wfMQ");
   assert.equal(searchedSources[0], "ytsearch");
 });
+
+test("buildQueueView produces 5 strictly unique button custom_ids even on single-page queues", async () => {
+  const { ControllerManager } = await import("../src/music/ControllerManager.js");
+  const fakeClient: any = { db: { get247Config: () => null } };
+  const ctrl = new ControllerManager(fakeClient);
+  const fakePlayer: any = {
+    position: 10_000,
+    repeatMode: "off",
+    queue: {
+      current: { info: { title: "Now", author: "A", duration: 180_000, isStream: false, uri: "https://youtu.be/1" } },
+      tracks: [
+        { info: { title: "Next", author: "B", duration: 200_000, isStream: false, uri: "https://youtu.be/2" } },
+      ],
+      utils: { totalDuration: () => 200_000 },
+    },
+  };
+  const view = ctrl.buildQueueView(fakePlayer, 1);
+  const ids = view.components[0].components.map((b) => (b.toJSON() as { custom_id?: string }).custom_id);
+  assert.equal(ids.length, 5);
+  assert.equal(new Set(ids).size, 5, `Duplicate custom_ids detected: ${ids.join(", ")}`);
+});

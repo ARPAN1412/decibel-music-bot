@@ -16,7 +16,9 @@ export function registerDiscordEvents(client: DecibelClient): void {
   // CRITICAL for Discord DAVE E2EE & Lavalink v4.3+:
   // Forward raw VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE packets (including channelId) to lavalink-client
   client.on("raw", (packet) => {
-    client.lavalink.sendRawData(packet);
+    Promise.resolve(client.lavalink.sendRawData(packet)).catch((err) => {
+      logger.warn("Lavalink", `Voice raw packet warning: ${err instanceof Error ? err.message : String(err)}`);
+    });
   });
 
   client.once(Events.ClientReady, async (readyClient) => {
@@ -43,10 +45,10 @@ export function registerDiscordEvents(client: DecibelClient): void {
       logger.warn("Commands", "Automatic slash command sync failed (you can retry via npm run deploy)", err)
     );
 
-    // Restore all persisted 24/7 Permanent Voice sessions once Lavalink is ready
+    // Restore all persisted 24/7 Permanent Voice sessions once Lavalink nodes finish sessionId handshake
     setTimeout(() => {
       client.stay247.restoreAllOnStartup().catch((err) => logger.error("Stay247", "Startup restore error", err));
-    }, 2500).unref();
+    }, 5000).unref();
   });
 
   client.on(Events.VoiceStateUpdate, (oldState, newState) => {

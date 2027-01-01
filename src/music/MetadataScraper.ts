@@ -57,7 +57,12 @@ export class MetadataScraper {
   async resolve(url: string): Promise<ScrapedCollection | null> {
     const lower = url.toLowerCase();
     try {
-      if (lower.includes("open.spotify.com") || lower.includes("spotify.link")) {
+      if (
+        lower.includes("open.spotify.com") ||
+        lower.includes("spotify.link") ||
+        lower.includes("spoti.fi") ||
+        lower.includes("link.tospotify.com")
+      ) {
         return await this.resolveSpotify(url);
       }
       if (lower.includes("deezer.com") || lower.includes("deezer.page.link")) {
@@ -76,9 +81,9 @@ export class MetadataScraper {
   }
 
   private async resolveSpotify(rawUrl: string): Promise<ScrapedCollection | null> {
-    // Follow short links (spotify.link)
+    // Follow short links (spotify.link, spoti.fi, link.tospotify.com)
     let targetUrl = rawUrl;
-    if (rawUrl.includes("spotify.link")) {
+    if (/spotify\.link|spoti\.fi|link\.tospotify\.com/i.test(rawUrl)) {
       const head = await fetch(rawUrl, { method: "GET", redirect: "follow", headers: BROWSER_HEADERS });
       targetUrl = head.url || rawUrl;
     }

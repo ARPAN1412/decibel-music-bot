@@ -12,6 +12,7 @@ import {
 import { ALL_SPONSORBLOCK_SEGMENTS, COLORS, EMOJI, RADIO_STATIONS } from "../config/constants.js";
 import { env, PATHS } from "../config/env.js";
 import type { AnnounceMode, Idle247Mode } from "../database/db.js";
+import { isNodeRateLimited, isNodeVoiceReady } from "../music/LavalinkManager.js";
 import { createErrorEmbed, createInfoEmbed, createSuccessEmbed, createWarnEmbed } from "../utils/embeds.js";
 import { formatUptime } from "../utils/format.js";
 import { hasDjPrivileges, isGuildAdmin } from "../utils/permissions.js";
@@ -434,7 +435,7 @@ const statsCommand: CommandModule = {
   async execute(client, interaction) {
     await interaction.deferReply();
     const allNodes = [...client.lavalink.nodeManager.nodes.values()];
-    const connectedNodes = allNodes.filter((n) => n.connected && Boolean(n.info));
+    const connectedNodes = allNodes.filter((n) => isNodeVoiceReady(n));
     const guildPlayer = interaction.guildId ? client.lavalink.getPlayer(interaction.guildId) : null;
     const node = guildPlayer?.node || connectedNodes[0] || allNodes[0];
     const memMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
@@ -454,10 +455,12 @@ const statsCommand: CommandModule = {
     const nodeInfo = node?.info;
     const nodeSummary = allNodes
       .map((n) => {
-        const ok = n.connected && Boolean(n.info);
+        const ok = isNodeVoiceReady(n);
+        const limited = isNodeRateLimited(n.id);
         const sys = ((n.stats?.cpu?.systemLoad ?? 0) * 100).toFixed(0);
         const pl = n.stats?.playingPlayers ?? 0;
-        return `${ok ? "🟢" : "🔴"} \`${n.id}\` (${sys}% CPU, ${pl} playing)`;
+        const badge = !ok ? "🔴" : limited ? "🟡" : "🟢";
+        return `${badge} \`${n.id}\` (${sys}% CPU, ${pl} playing${limited ? ", 429 cooldown" : ""})`;
       })
       .join("\n");
 

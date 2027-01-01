@@ -96,17 +96,26 @@ const hasLocalStreamBinaries =
   !isRemoteLavalink && fs.existsSync(PATHS.ytdlpExe) && fs.existsSync(PATHS.ffmpegExe);
 
 /**
- * Verified fast public Lavalink v4.3+/v4.4 SSL (DAVE E2EE) pool for cloud hosting.
- * Ordered fastest & most reliable first (vinster: <1s YT+Spotify+Search; trinium: v4.3.0 backup).
- */
-/**
  * Verified low-load public Lavalink v4.3+/v4.4 SSL (DAVE E2EE) pool for cloud hosting.
- * Live health-scored by pickHealthyNode() (CPU load, playingPlayers, frame deficits):
- * 1. cloud-serenetia (Rust Marian v4.4.51 — ZERO Java GC stutters, ~9% CPU, ~4 playing players, 30+ sources)
- * 2. cloud-cratehost (India v4.3.0 — low-latency Asia routing, ~22% CPU, ~7 playing players)
- * 3. cloud-vinster   (v4.3.0 — last-resort backup only when #1 and #2 are unavailable)
+ * Live health-scored by pickHealthyNode() (CPU load, playingPlayers, frame deficits, 429 rate-limit cooldowns):
+ * 1. cloud-cratehost (India v4.3.0 — ZERO 429 rate limits, ~23% CPU, ~20 playing players, fast YT + Spotify + Playlists)
+ * 2. cloud-serenetia (Rust Marian v4.4.51 — ~11% CPU, zero GC stutters, SoundCloud/Radio/TikTok; skipped by autocomplete to avoid 429)
+ * 3. cloud-vinster   (v4.3.0 — ZERO 429 rate limits, all 8/8 sources incl. SoundCloud/Deezer/Radio; last-resort backup #3)
  */
 export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
+  {
+    id: "cloud-cratehost",
+    host: "lavalink-free.cratehost.in",
+    port: 443,
+    authorization: "https://cratehost.in",
+    secure: true,
+    retryAmount: 40,
+    retryDelay: 10_000,
+    requestSignalTimeoutMS: 20_000,
+    heartBeatInterval: 25_000,
+    enablePingOnStatsCheck: true,
+    autoChecks: { pluginValidations: false, sourcesValidations: false },
+  },
   {
     id: "cloud-serenetia",
     host: "lavalinkv4.serenetia.com",
@@ -115,22 +124,9 @@ export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
     secure: true,
     retryAmount: 30,
     retryDelay: 15_000,
-    requestSignalTimeoutMS: 25_000,
-    heartBeatInterval: 60_000,
-    enablePingOnStatsCheck: false,
-    autoChecks: { pluginValidations: false, sourcesValidations: false },
-  },
-  {
-    id: "cloud-cratehost",
-    host: "lavalink-free.cratehost.in",
-    port: 443,
-    authorization: "https://cratehost.in",
-    secure: true,
-    retryAmount: 30,
-    retryDelay: 15_000,
-    requestSignalTimeoutMS: 25_000,
-    heartBeatInterval: 60_000,
-    enablePingOnStatsCheck: false,
+    requestSignalTimeoutMS: 20_000,
+    heartBeatInterval: 25_000,
+    enablePingOnStatsCheck: true,
     autoChecks: { pluginValidations: false, sourcesValidations: false },
   },
   {
@@ -140,10 +136,10 @@ export const DEFAULT_CLOUD_LAVALINK_NODES: LavalinkNodeOptions[] = [
     authorization: "youshallnotpass",
     secure: true,
     retryAmount: 20,
-    retryDelay: 25_000,
-    requestSignalTimeoutMS: 25_000,
-    heartBeatInterval: 60_000,
-    enablePingOnStatsCheck: false,
+    retryDelay: 30_000,
+    requestSignalTimeoutMS: 20_000,
+    heartBeatInterval: 10_000,
+    enablePingOnStatsCheck: true,
     autoChecks: { pluginValidations: false, sourcesValidations: false },
   },
 ];

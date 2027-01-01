@@ -1,11 +1,19 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { Player, SearchPlatform, SearchResult, Track, UnresolvedTrack } from "lavalink-client";
+import type { LavalinkNode, Player, SearchPlatform, SearchResult, Track, UnresolvedTrack } from "lavalink-client";
 import { env, PATHS } from "../config/env.js";
 import { isValidHttpUrl } from "../utils/format.js";
 import { logger } from "../utils/logger.js";
 import { MetadataScraper } from "./MetadataScraper.js";
-import { isNodeOverloaded, pickHealthyNode } from "./LavalinkManager.js";
+import {
+  getHealthyNodesOrderedFromManager,
+  isNodeOverloaded,
+  isNodeRateLimited,
+  isNodeVoiceReady,
+  markNodeRateLimited,
+  pickHealthyNode,
+  switchPlayerNodeSafe,
+} from "./LavalinkManager.js";
 import type { StreamProxyServer } from "./StreamProxyServer.js";
 import type { DecibelClient, TrackRequesterData } from "../types/bot.js";
 
@@ -20,9 +28,29 @@ export type InputClassification =
   | "search";
 
 const DIRECT_MEDIA_EXT = /\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|mp4|mov|m3u8|pls|m3u)(\?.*)?$/i;
+const VALID_LOAD_TYPES = new Set(["track", "playlist", "search", "empty", "error"]);
+
+/**
+ * Cleans user input: trims whitespace, strips Discord `<url>` embed-suppression brackets,
+ * and converts `spotify:track:ID` URIs into standard HTTPS URLs.
+ */
+export function normalizeQueryInput(rawQuery: string): string {
+  let q = rawQuery.trim();
+  if (q.startsWith("<") && q.endsWith(">") && q.length > 2) {
+    const inner = q.slice(1, -1).trim();
+    if (/^https?:\/\//i.test(inner)) {
+      q = inner;
+    }
+  }
+  const spUri = q.match(/^spotify:(track|album|playlist|artist):([A-Za-z0-9]+)$/i);
+  if (spUri) {
+    q = `https://open.spotify.com/${spUri[1].toLowerCase()}/${spUri[2]}`;
+  }
+  return q;
+}
 
 export function classifyInput(rawQuery: string): InputClassification {
-  const query = rawQuery.trim();
+  const query = normalizeQueryInput(rawQuery);
   if (!isValidHttpUrl(query)) return "search";
 
   let host = "";
@@ -66,6 +94,8 @@ export function classifyInput(rawQuery: string): InputClassification {
   if (
     host === "open.spotify.com" ||
     host === "spotify.link" ||
+    host === "spoti.fi" ||
+    host === "link.tospotify.com" ||
     host === "music.apple.com" ||
     host === "deezer.com" ||
     host.endsWith(".deezer.com") ||
@@ -107,6 +137,7 @@ export interface UniversalResolveResult {
   playlistUrl?: string;
   tracks: (Track | UnresolvedTrack)[];
   errorMessage?: string;
+  resolvedNodeId?: string;
 }
 
 interface YtDlpJson {
@@ -138,7 +169,7 @@ export class UniversalResolver {
     requester: TrackRequesterData,
     preferredSource?: SearchPlatform
   ): Promise<UniversalResolveResult> {
-    const query = rawQuery.trim();
+    const query = normalizeQueryInput(rawQuery);
     if (!query) {
       return { loadType: "empty", tierUsed: 1, tracks: [] };
     }
@@ -146,41 +177,55 @@ export class UniversalResolver {
     const kind = classifyInput(query);
     logger.debug("UniversalResolver", `Resolving [${kind}]: ${query}`);
 
-    // Plain text search -> Tier 1 Lavalink search
+    // Plain text search -> Multi-Node + Multi-Source Tier 1 search (ytmsearch -> ytsearch -> dzsearch -> scsearch)
     if (kind === "search") {
-      return await this.resolveViaLavalink(player, query, requester, preferredSource || "ytmsearch");
+      const searchOrder: SearchPlatform[] = [];
+      for (const s of [preferredSource || "ytmsearch", "ytmsearch", "ytsearch", "dzsearch", "scsearch"] as SearchPlatform[]) {
+        if (!searchOrder.includes(s)) searchOrder.push(s);
+      }
+      return await this.resolveAcrossNodes(player, query, requester, searchOrder);
     }
 
     // Exotic URLs (TikTok, IG, X, Reddit, Bilibili, Mixcloud, etc.)
     if (kind === "exotic_url") {
-      // On cloud/Wispbyte multi-node Lavalink, remote nodes natively support TikTok/Reddit/Bilibili/Mixcloud/GDrive/etc.!
       if (!env.hasLocalStreamBinaries) {
-        return await this.resolveViaLavalink(player, query, requester);
+        return await this.resolveAcrossNodes(player, query, requester);
       }
       const ytdlpRes = await this.resolveViaYtDlp(player, query, requester);
       if (ytdlpRes.tracks.length > 0) return ytdlpRes;
-      // Fallback: try raw Lavalink HTTP in case it's an extensionless direct icecast radio URL
-      const httpRes = await this.resolveViaLavalink(player, query, requester);
+      const httpRes = await this.resolveAcrossNodes(player, query, requester);
       if (httpRes.tracks.length > 0) return httpRes;
       return ytdlpRes;
     }
 
-    // LavaSrc platforms (Spotify, Apple Music, Deezer, Tidal, etc.)
+    // LavaSrc platforms (Spotify, Apple Music, Deezer, Tidal, JioSaavn, etc.)
     if (kind === "lavasrc_mirror") {
-      const tier1 = await this.resolveViaLavalink(player, query, requester);
+      const tier1 = await this.resolveAcrossNodes(player, query, requester);
       if (tier1.tracks.length > 0) return tier1;
 
-      logger.info("UniversalResolver", `Tier 1 LavaSrc empty for ${query}; trying Tier 2 Zero-Key Mirror`);
+      logger.info("UniversalResolver", `Tier 1 LavaSrc failed/empty across nodes for ${query}; trying Tier 2 Zero-Key Mirror`);
       const tier2 = await this.resolveViaZeroKeyMirror(player, query, requester);
       if (tier2.tracks.length > 0) return tier2;
 
-      if (!env.hasLocalStreamBinaries) return tier2;
+      if (!env.hasLocalStreamBinaries) return tier2.errorMessage ? tier2 : tier1;
       return await this.resolveViaYtDlp(player, query, requester);
     }
 
-    // YouTube, Native Lavalink (SoundCloud/Bandcamp/Twitch/Vimeo), and Direct Media -> Tier 1 first
-    const tier1 = await this.resolveViaLavalink(player, query, requester);
+    // YouTube, Native Lavalink (SoundCloud/Bandcamp/Twitch/Vimeo), and Direct Media -> Multi-Node Tier 1 first
+    const tier1 = await this.resolveAcrossNodes(player, query, requester);
     if (tier1.tracks.length > 0) return tier1;
+
+    // Zero-fail Cloud/Local oEmbed mirror fallback if direct YouTube or SoundCloud URL failed on every node!
+    if (kind === "youtube" || (kind === "native_lavalink" && query.toLowerCase().includes("soundcloud.com"))) {
+      logger.info("UniversalResolver", `Direct [${kind}] URL failed across nodes for ${query}; trying oEmbed mirror fallback`);
+      const oembedRes = await this.resolveViaOEmbedMirror(
+        player,
+        query,
+        kind === "youtube" ? "youtube" : "soundcloud",
+        requester
+      );
+      if (oembedRes.tracks.length > 0) return oembedRes;
+    }
 
     if (!env.hasLocalStreamBinaries) return tier1;
 
@@ -189,25 +234,62 @@ export class UniversalResolver {
     return await this.resolveViaYtDlp(player, query, requester);
   }
 
-  private async resolveViaLavalink(
-    player: Player,
+  private getCandidateNodes(player: Player): LavalinkNode[] {
+    const ordered = getHealthyNodesOrderedFromManager(player.LavalinkManager, {
+      preferredNodeId: player.node?.id,
+    });
+    if (ordered.length > 0) return ordered;
+    return player.node?.connected ? [player.node] : [];
+  }
+
+  private nodeSupportsSearchPlatform(node: LavalinkNode, source: SearchPlatform): boolean {
+    const managers = node.info?.sourceManagers;
+    if (!managers || managers.length === 0) return true;
+    const s = String(source).toLowerCase();
+    if (s === "ytmsearch" || s === "ytsearch") return managers.includes("youtube");
+    if (s === "scsearch") return managers.includes("soundcloud");
+    if (s === "dzsearch") return managers.includes("deezer");
+    if (s === "spsearch") return managers.includes("spotify");
+    if (s === "jssearch") return managers.includes("jiosaavn");
+    if (s === "amsearch") return managers.includes("applemusic");
+    return true;
+  }
+
+  private async resolveOnSingleNode(
+    node: LavalinkNode,
     query: string,
     requester: TrackRequesterData,
     source?: SearchPlatform
-  ): Promise<UniversalResolveResult> {
+  ): Promise<UniversalResolveResult & { transportError?: boolean }> {
     try {
-      const res = (await player.search(
+      const res = (await node.search(
         source ? { query, source } : { query },
         requester,
         false
       )) as SearchResult;
 
-      if (!res || res.loadType === "empty" || res.loadType === "error" || !res.tracks?.length) {
+      // CRITICAL: lavalink-client does NOT throw on HTTP 429 / 502 / 503 — it returns { loadType: undefined, tracks: [] }!
+      if (!res || !VALID_LOAD_TYPES.has(String(res.loadType))) {
+        markNodeRateLimited(node.id, 180_000);
+        logger.warn(
+          "UniversalResolver",
+          `Node "${node.id}" returned invalid/rate-limited loadType (${String(res?.loadType)}) for "${query.slice(0, 80)}"`
+        );
         return {
-          loadType: res?.loadType === "error" ? "error" : "empty",
+          loadType: "error",
           tierUsed: 1,
           tracks: [],
-          errorMessage: res?.exception?.message,
+          errorMessage: `Node ${node.id} rate-limited or returned invalid response`,
+          transportError: true,
+        };
+      }
+
+      if (res.loadType === "empty" || res.loadType === "error" || !res.tracks?.length) {
+        return {
+          loadType: res.loadType === "error" ? "error" : "empty",
+          tierUsed: 1,
+          tracks: [],
+          errorMessage: res.exception?.message,
         };
       }
 
@@ -222,15 +304,119 @@ export class UniversalResolver {
         playlistName: res.playlist?.name,
         playlistUrl: res.playlist?.uri || (isValidHttpUrl(query) ? query : undefined),
         tracks: res.tracks,
+        resolvedNodeId: node.id,
       };
     } catch (err) {
-      logger.debug("UniversalResolver", `Lavalink search error for ${query}`, err);
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransport = /429|too many|unexpected token|json|timeout|aborted|fetch failed|not connected|socket|econnreset/i.test(msg);
+      if (isTransport) {
+        markNodeRateLimited(node.id, 180_000);
+      }
+      logger.warn("UniversalResolver", `Node "${node.id}" search threw (${source || "url"}) for "${query.slice(0, 80)}": ${msg}`);
       return {
         loadType: "error",
         tierUsed: 1,
         tracks: [],
-        errorMessage: err instanceof Error ? err.message : String(err),
+        errorMessage: msg,
+        transportError: isTransport,
       };
+    }
+  }
+
+  /**
+   * Resolves a query or URL automatically failing over across ALL healthy connected Lavalink nodes
+   * (and fallback search platforms for text queries), so a single 429-rate-limited or source-limited
+   * node NEVER breaks /play!
+   */
+  private async resolveAcrossNodes(
+    player: Player,
+    query: string,
+    requester: TrackRequesterData,
+    sources?: SearchPlatform[]
+  ): Promise<UniversalResolveResult> {
+    const nodes = this.getCandidateNodes(player);
+    if (nodes.length === 0) {
+      return {
+        loadType: "error",
+        tierUsed: 1,
+        tracks: [],
+        errorMessage: "No connected Lavalink nodes available.",
+      };
+    }
+
+    let lastResult: UniversalResolveResult = { loadType: "empty", tierUsed: 1, tracks: [] };
+    const failedTransportNodes = new Set<string>();
+
+    // Text search: try primary source across all healthy nodes first, then fallback sources
+    if (sources && sources.length > 0) {
+      for (const src of sources) {
+        for (const node of nodes) {
+          if (failedTransportNodes.has(node.id)) continue;
+          if (!this.nodeSupportsSearchPlatform(node, src)) continue;
+
+          const res = await this.resolveOnSingleNode(node, query, requester, src);
+          if (res.tracks.length > 0) return res;
+          if (res.transportError) failedTransportNodes.add(node.id);
+          if (res.errorMessage && !lastResult.errorMessage) lastResult = res;
+        }
+      }
+
+      logger.warn(
+        "UniversalResolver",
+        `All nodes/sources exhausted for text search "${query.slice(0, 80)}" (tried ${nodes.map((n) => n.id).join(", ")})`
+      );
+      return lastResult;
+    }
+
+    // Direct URL: try every healthy node in priority order (e.g. Cratehost -> Serenetia -> Vinster)
+    for (const node of nodes) {
+      const res = await this.resolveOnSingleNode(node, query, requester);
+      if (res.tracks.length > 0) return res;
+      if (res.errorMessage && !lastResult.errorMessage) lastResult = res;
+    }
+
+    logger.warn(
+      "UniversalResolver",
+      `All nodes returned empty/error for URL "${query.slice(0, 100)}" (tried ${nodes.map((n) => n.id).join(", ")})`
+    );
+    return lastResult;
+  }
+
+  /**
+   * Zero-key oEmbed mirror fallback for YouTube or SoundCloud links when direct URL loading fails on all remote nodes.
+   */
+  private async resolveViaOEmbedMirror(
+    player: Player,
+    url: string,
+    platform: "youtube" | "soundcloud",
+    requester: TrackRequesterData
+  ): Promise<UniversalResolveResult> {
+    try {
+      const endpoint =
+        platform === "youtube"
+          ? `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`
+          : `https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(url)}`;
+      const res = await fetch(endpoint, { signal: AbortSignal.timeout(6000) });
+      if (!res.ok) return { loadType: "empty", tierUsed: 2, tracks: [] };
+      const data = (await res.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
+      if (!data.title) return { loadType: "empty", tierUsed: 2, tracks: [] };
+
+      const mirrored = await this.searchMirrorTrack(player, data.title, data.author_name || "", requester, {
+        originalUri: url,
+        displaySource: platform,
+        artworkUrl: data.thumbnail_url ?? null,
+      });
+      if (!mirrored) return { loadType: "empty", tierUsed: 2, tracks: [] };
+
+      return {
+        loadType: "track",
+        tierUsed: 2,
+        tracks: [mirrored],
+        resolvedNodeId: (mirrored.userData as Record<string, unknown> | undefined)?.resolvedNodeId as string | undefined,
+      };
+    } catch (err) {
+      logger.debug("UniversalResolver", `oEmbed fallback failed for ${url}`, err);
+      return { loadType: "empty", tierUsed: 2, tracks: [] };
     }
   }
 
@@ -292,11 +478,13 @@ export class UniversalResolver {
       playlistName: scraped.playlistName,
       playlistUrl: scraped.playlistUrl || url,
       tracks,
+      resolvedNodeId: (tracks[0]?.userData as Record<string, unknown> | undefined)?.resolvedNodeId as string | undefined,
     };
   }
 
   /**
-   * Searches YouTube Music (with YouTube fallback) for a mirrored track and preserves original platform metadata.
+   * Searches across ALL healthy Lavalink nodes and fallback engines (ytmsearch -> ytsearch -> dzsearch -> scsearch)
+   * for a mirrored track while preserving original platform metadata.
    */
   async searchMirrorTrack(
     player: Player,
@@ -305,27 +493,30 @@ export class UniversalResolver {
     requester: TrackRequesterData,
     meta: { originalUri?: string; displaySource?: string; artworkUrl?: string | null; durationMs?: number }
   ): Promise<Track | null> {
-    const cleanAuthor = author && author.toLowerCase() !== "spotify" && author.toLowerCase() !== "applemusic" ? author : "";
+    const cleanAuthor =
+      author && !/^(spotify|applemusic|deezer|tidal|shazam|unknown|unknown artist)$/i.test(author.trim())
+        ? author.trim()
+        : "";
     const searchQuery = cleanAuthor ? `${title} ${cleanAuthor}`.trim() : title.trim();
 
-    for (const source of ["ytmsearch", "ytsearch"] as SearchPlatform[]) {
-      try {
-        const res = (await player.search({ query: searchQuery, source }, requester, false)) as SearchResult;
-        const match = res?.tracks?.[0];
-        if (match && match.encoded) {
-          match.info.title = title || match.info.title;
-          if (cleanAuthor) match.info.author = cleanAuthor;
-          if (meta.artworkUrl) match.info.artworkUrl = meta.artworkUrl;
-          match.userData = {
-            ...(match.userData || {}),
-            ...(meta.originalUri ? { originalUri: meta.originalUri } : {}),
-            ...(meta.displaySource ? { displaySource: meta.displaySource } : {}),
-          };
-          return match;
-        }
-      } catch (err) {
-        logger.debug("UniversalResolver", `Mirror search failed on ${source} for "${searchQuery}"`, err);
-      }
+    const res = await this.resolveAcrossNodes(player, searchQuery, requester, [
+      "ytmsearch",
+      "ytsearch",
+      "dzsearch",
+      "scsearch",
+    ]);
+    const match = res.tracks[0];
+    if (match && "encoded" in match && match.encoded) {
+      match.info.title = title || match.info.title;
+      if (cleanAuthor) match.info.author = cleanAuthor;
+      if (meta.artworkUrl) match.info.artworkUrl = meta.artworkUrl;
+      match.userData = {
+        ...(match.userData || {}),
+        ...(meta.originalUri ? { originalUri: meta.originalUri } : {}),
+        ...(meta.displaySource ? { displaySource: meta.displaySource } : {}),
+        ...(res.resolvedNodeId ? { resolvedNodeId: res.resolvedNodeId } : {}),
+      };
+      return match as Track;
     }
     return null;
   }
@@ -603,14 +794,16 @@ export async function enqueueMusic(client: DecibelClient, opts: EnqueueOptions):
     }
   } else {
     player.textChannelId = opts.textChannelId;
-    // Migrate immediately if current node is unready OR overloaded (when idle)!
-    const nodeBroken = !player.node?.connected || !player.node?.info;
-    const idleOnBusyNode = !player.playing && !player.paused && isNodeOverloaded(player.node) && healthyNode.id !== player.node?.id;
-    if (nodeBroken || idleOnBusyNode) {
+    // Migrate immediately if current node is unready (missing sessionId/info), rate-limited (429), OR overloaded (when idle)!
+    const nodeBroken = !isNodeVoiceReady(player.node);
+    const idleOnBadNode =
+      !player.playing &&
+      !player.paused &&
+      (isNodeRateLimited(player.node?.id) || isNodeOverloaded(player.node)) &&
+      healthyNode.id !== player.node?.id;
+    if (nodeBroken || idleOnBadNode) {
       logger.info("UniversalResolver", `Switching player ${opts.guildId} from ${player.node?.id} -> cleaner node ${healthyNode.id}`);
-      await player.changeNode(healthyNode, false).catch(() => {
-        player!.node = healthyNode;
-      });
+      await switchPlayerNodeSafe(player, healthyNode);
     }
   }
 
@@ -629,6 +822,10 @@ export async function enqueueMusic(client: DecibelClient, opts: EnqueueOptions):
   const res = await client.resolver.resolve(player, opts.query, opts.requester, opts.preferredSource);
 
   if (res.tracks.length === 0) {
+    logger.warn(
+      "UniversalResolver",
+      `No tracks resolved in guild ${opts.guildId} for "${opts.query.slice(0, 100)}"${res.errorMessage ? ` | ${res.errorMessage}` : ""}`
+    );
     // Don't leave if 24/7 mode is active or already playing!
     if (!player.playing && !player.paused && !stay247?.enabled) {
       client.stay247.scheduleIdleDisconnect(opts.guildId);
@@ -641,6 +838,19 @@ export async function enqueueMusic(client: DecibelClient, opts: EnqueueOptions):
       result: res,
       player,
     };
+  }
+
+  // If a different healthy node resolved the track (e.g. Cratehost -> Serenetia/Vinster for SoundCloud/Radio or 429 failover)
+  // and the player is idle, align the player to that exact node so encoded tracks & plugins match 100%!
+  if (res.resolvedNodeId && res.resolvedNodeId !== player.node?.id && !player.playing && !player.paused) {
+    const resolvedNode = client.lavalink.nodeManager.nodes.get(res.resolvedNodeId);
+    if (isNodeVoiceReady(resolvedNode)) {
+      logger.info(
+        "UniversalResolver",
+        `Aligning idle player ${opts.guildId} from ${player.node?.id} -> ${resolvedNode.id} to match resolved track`
+      );
+      await switchPlayerNodeSafe(player, resolvedNode);
+    }
   }
 
   // Enforce max queue size

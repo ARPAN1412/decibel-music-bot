@@ -4,7 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { PATHS } from "../src/config/env.js";
 import { DecibelDatabase } from "../src/database/db.js";
-import { classifyInput } from "../src/music/UniversalResolver.js";
+import {
+  clearNodeRateLimit,
+  computeNodeLoadScore,
+  isNodeRateLimited,
+  markNodeRateLimited,
+} from "../src/music/LavalinkManager.js";
+import { classifyInput, normalizeQueryInput, UniversalResolver } from "../src/music/UniversalResolver.js";
 import { StreamProxyServer } from "../src/music/StreamProxyServer.js";
 import {
   detectSourceBadge,
@@ -38,6 +44,14 @@ test("UniversalResolver classifies all link tiers accurately", () => {
 
   assert.equal(classifyInput("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"), "lavasrc_mirror");
   assert.equal(classifyInput("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"), "lavasrc_mirror");
+  assert.equal(classifyInput("https://spoti.fi/3abcXYZ"), "lavasrc_mirror");
+  assert.equal(classifyInput("spotify:track:0VjIjW4GlUZAMYd2vXMi3b"), "lavasrc_mirror");
+  assert.equal(classifyInput("<https://youtu.be/dQw4w9WgXcQ>"), "youtube");
+  assert.equal(normalizeQueryInput("<https://youtu.be/dQw4w9WgXcQ>"), "https://youtu.be/dQw4w9WgXcQ");
+  assert.equal(
+    normalizeQueryInput("spotify:track:0VjIjW4GlUZAMYd2vXMi3b"),
+    "https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b"
+  );
   assert.equal(classifyInput("https://music.apple.com/us/album/example/12345"), "lavasrc_mirror");
   assert.equal(classifyInput("https://www.deezer.com/track/3135556"), "lavasrc_mirror");
   assert.equal(classifyInput("https://tidal.com/browse/track/12345"), "lavasrc_mirror");
@@ -206,4 +220,77 @@ test("StreamProxyServer starts, serves health/HEAD probes, and stops cleanly", a
   } finally {
     await proxy.stop();
   }
+});
+
+test("Rate-limited (HTTP 429) Lavalink nodes are immediately cooled down and failed over across nodes", async () => {
+  clearNodeRateLimit("node-429");
+  clearNodeRateLimit("node-ok");
+
+  const fakeTrack = {
+    encoded: "FAKE_ENCODED_TRACK",
+    info: { title: "Blinding Lights", author: "The Weeknd", duration: 200_000, isStream: false, sourceName: "youtube" },
+  };
+
+  const nodeNoSession: any = {
+    id: "node-no-session",
+    connected: true,
+    sessionId: null,
+    info: { sourceManagers: ["youtube"] },
+    stats: { cpu: { systemLoad: 0.01, lavalinkLoad: 0.01 }, playingPlayers: 0, players: 0 },
+    async search() {
+      throw new Error("Should never pick a node without sessionId");
+    },
+  };
+
+  const node429: any = {
+    id: "node-429",
+    connected: true,
+    sessionId: "sess-429",
+    info: { sourceManagers: ["youtube", "spotify", "soundcloud", "deezer"] },
+    stats: { cpu: { systemLoad: 0.1, lavalinkLoad: 0.05 }, playingPlayers: 5, players: 20 },
+    async search() {
+      // Simulates lavalink-client behavior on HTTP 429: loadType is undefined, tracks is []
+      return { loadType: undefined, exception: null, tracks: [] };
+    },
+  };
+
+  const nodeOk: any = {
+    id: "node-ok",
+    connected: true,
+    sessionId: "sess-ok",
+    info: { sourceManagers: ["youtube", "spotify", "soundcloud", "deezer"] },
+    stats: { cpu: { systemLoad: 0.25, lavalinkLoad: 0.18 }, playingPlayers: 15, players: 120 },
+    async search() {
+      return { loadType: "search", exception: null, tracks: [fakeTrack] };
+    },
+  };
+
+  const fakePlayer: any = {
+    node: node429,
+    LavalinkManager: {
+      nodeManager: {
+        nodes: new Map([
+          ["node-no-session", nodeNoSession],
+          ["node-429", node429],
+          ["node-ok", nodeOk],
+        ]),
+      },
+    },
+  };
+
+  const resolver = new UniversalResolver(new StreamProxyServer());
+  const res = await resolver.resolve(fakePlayer, "blinding lights", { id: "1", username: "tester" });
+
+  assert.equal(res.tracks.length, 1);
+  assert.equal(res.tracks[0].info.title, "Blinding Lights");
+  assert.equal(res.resolvedNodeId, "node-ok");
+  assert.equal(isNodeRateLimited("node-429"), true);
+  assert.equal(isNodeRateLimited("node-ok"), false);
+  assert.ok(computeNodeLoadScore(node429, 0) > computeNodeLoadScore(nodeOk, 1));
+
+  // Verify manual mark/clear works
+  markNodeRateLimited("node-ok", 60_000);
+  assert.equal(isNodeRateLimited("node-ok"), true);
+  clearNodeRateLimit("node-429");
+  clearNodeRateLimit("node-ok");
 });

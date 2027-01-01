@@ -2,7 +2,7 @@ import { EmbedBuilder, GuildMember, MessageFlags, SlashCommandBuilder } from "di
 import type { EQBand } from "lavalink-client";
 import { COLORS, EMOJI, RADIO_STATIONS } from "../config/constants.js";
 import { applyFilterPreset, FILTER_PRESETS } from "../music/FilterPresets.js";
-import { pickHealthyNode } from "../music/LavalinkManager.js";
+import { pickHealthyNode, switchPlayerNodeSafe } from "../music/LavalinkManager.js";
 import { enqueueMusic } from "../music/UniversalResolver.js";
 import { createErrorEmbed, createInfoEmbed, createSuccessEmbed } from "../utils/embeds.js";
 import { truncate } from "../utils/format.js";
@@ -325,12 +325,10 @@ const fixAudioCommand: CommandModule = {
     const bestNode = pickHealthyNode(client);
     let movedMsg = `Staying on cleanest node \`${prevNodeId}\``;
     if (bestNode && bestNode.id !== prevNodeId) {
-      try {
-        await player.changeNode(bestNode, false);
-        movedMsg = `Switched audio node \`${prevNodeId}\` → \`${bestNode.id}\``;
-      } catch {
-        movedMsg = `Refreshed on node \`${prevNodeId}\``;
-      }
+      const switched = await switchPlayerNodeSafe(player, bestNode);
+      movedMsg = switched
+        ? `Switched audio node \`${prevNodeId}\` → \`${bestNode.id}\``
+        : `Refreshed on node \`${prevNodeId}\``;
     }
 
     const activeNode = player.node;

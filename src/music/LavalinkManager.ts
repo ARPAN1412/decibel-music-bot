@@ -6,8 +6,44 @@ import { createWarnEmbed } from "../utils/embeds.js";
 import type { DecibelClient, TrackRequesterData } from "../types/bot.js";
 
 /**
- * Scores a Lavalink node by live audio smoothness (lower score = smoother, zero-stutter audio).
- * Heavily penalizes overloaded public nodes (high CPU, many concurrent players, frame deficits/nulled).
+ * Tracks temporary HTTP 429 / transport cooldowns per Lavalink node so a rate-limited
+ * shared-IP node is immediately bypassed for search & playback until its window resets.
+ */
+const nodeCooldownUntil = new Map<string, number>();
+
+/** Nodes with tight per-IP search rate limits — never burn their quota on /play autocomplete. */
+const AUTOCOMPLETE_AVOID_NODES = new Set<string>(["cloud-serenetia"]);
+
+export function markNodeRateLimited(nodeId: string, cooldownMs = 180_000): void {
+  const until = Date.now() + cooldownMs;
+  const prev = nodeCooldownUntil.get(nodeId) ?? 0;
+  if (until > prev) {
+    nodeCooldownUntil.set(nodeId, until);
+    logger.warn(
+      "Lavalink",
+      `Node "${nodeId}" marked rate-limited/degraded for ${Math.round(cooldownMs / 1000)}s — routing traffic to healthy backup nodes`
+    );
+  }
+}
+
+export function isNodeRateLimited(nodeId: string | null | undefined): boolean {
+  if (!nodeId) return false;
+  const until = nodeCooldownUntil.get(nodeId);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    nodeCooldownUntil.delete(nodeId);
+    return false;
+  }
+  return true;
+}
+
+export function clearNodeRateLimit(nodeId: string): void {
+  nodeCooldownUntil.delete(nodeId);
+}
+
+/**
+ * Scores a Lavalink node by live audio smoothness & reliability (lower score = smoother, zero-stutter audio).
+ * Heavily penalizes rate-limited nodes (HTTP 429) and overloaded public nodes (high CPU, many players, frame deficits).
  */
 export function computeNodeLoadScore(node: LavalinkNode, priorityIndex = 0): number {
   const sysLoad = node.stats?.cpu?.systemLoad ?? 0.25;
@@ -16,20 +52,26 @@ export function computeNodeLoadScore(node: LavalinkNode, priorityIndex = 0): num
   const total = node.stats?.players ?? 0;
   const deficit = node.stats?.frameStats?.deficit ?? 0;
   const nulled = node.stats?.frameStats?.nulled ?? 0;
+  const rateLimitPenalty = isNodeRateLimited(node.id) ? 5000 : 0;
+  const overloadPenalty = sysLoad > 0.58 || lavaLoad > 0.30 ? 300 : 0;
 
   return (
+    rateLimitPenalty +
+    overloadPenalty +
     sysLoad * 120 +
     lavaLoad * 180 +
-    playing * 2.0 +
-    total * 0.05 +
+    playing * 1.8 +
+    total * 0.04 +
     (deficit > 0 ? 400 + deficit * 5 : 0) +
     (nulled > 0 ? 300 + nulled * 5 : 0) +
-    priorityIndex * 8
+    priorityIndex * 25
   );
 }
 
 export function isNodeOverloaded(node: LavalinkNode | null | undefined): boolean {
-  if (!node?.stats) return false;
+  if (!node) return false;
+  if (isNodeRateLimited(node.id)) return true;
+  if (!node.stats) return false;
   const sysLoad = node.stats.cpu?.systemLoad ?? 0;
   const lavaLoad = node.stats.cpu?.lavalinkLoad ?? 0;
   const deficit = node.stats.frameStats?.deficit ?? 0;
@@ -37,19 +79,95 @@ export function isNodeOverloaded(node: LavalinkNode | null | undefined): boolean
   return sysLoad > 0.58 || lavaLoad > 0.30 || deficit > 10 || nulled > 10;
 }
 
+export function isNodeVoiceReady(node: LavalinkNode | null | undefined): node is LavalinkNode {
+  return Boolean(node && node.connected && node.info && node.sessionId);
+}
+
+/**
+ * Returns ALL truly ready Lavalink nodes (`connected && info && sessionId`) sorted best-first.
+ */
+export function getHealthyNodesOrderedFromManager(
+  manager: LavalinkManager,
+  opts?: { excludeNodeId?: string; preferredNodeId?: string; forAutocomplete?: boolean }
+): LavalinkNode[] {
+  const nodes = [...manager.nodeManager.nodes.values()];
+  const ready = nodes
+    .map((node, idx) => ({ node, idx }))
+    .filter(
+      ({ node }) =>
+        isNodeVoiceReady(node) &&
+        (!opts?.excludeNodeId || node.id !== opts.excludeNodeId)
+    );
+
+  if (ready.length === 0) return [];
+
+  ready.sort((a, b) => {
+    // For autocomplete, strongly avoid nodes with strict per-IP 429 rate limits (like cloud-serenetia)
+    if (opts?.forAutocomplete) {
+      const aAvoid = AUTOCOMPLETE_AVOID_NODES.has(a.node.id) ? 1 : 0;
+      const bAvoid = AUTOCOMPLETE_AVOID_NODES.has(b.node.id) ? 1 : 0;
+      if (aAvoid !== bAvoid) return aAvoid - bAvoid;
+    }
+    return computeNodeLoadScore(a.node, a.idx) - computeNodeLoadScore(b.node, b.idx);
+  });
+
+  // If a preferred node (e.g. current player's node) is healthy, not rate-limited, and not overloaded, try it first
+  if (opts?.preferredNodeId && !opts.forAutocomplete) {
+    const prefIdx = ready.findIndex(
+      ({ node }) =>
+        node.id === opts.preferredNodeId && !isNodeRateLimited(node.id) && !isNodeOverloaded(node)
+    );
+    if (prefIdx > 0) {
+      const [pref] = ready.splice(prefIdx, 1);
+      ready.unshift(pref);
+    }
+  }
+
+  return ready.map((r) => r.node);
+}
+
 /**
  * Picks the smoothest, lowest-load truly ready Lavalink node (`connected && Boolean(node.info)`).
- * Automatically avoids overloaded nodes with high CPU or frame deficits so audio stays crystal clear!
+ * Automatically avoids rate-limited (429) and overloaded nodes so searches & audio stay rock-solid!
  */
-export function pickHealthyNode(client: DecibelClient, excludeNodeId?: string): LavalinkNode | null {
-  const nodes = [...client.lavalink.nodeManager.nodes.values()];
-  const ready = nodes
-    .map((n, idx) => ({ node: n, idx }))
-    .filter(({ node }) => node.connected && Boolean(node.info) && (!excludeNodeId || node.id !== excludeNodeId));
+export function pickHealthyNode(
+  client: DecibelClient,
+  excludeNodeId?: string,
+  opts?: { forAutocomplete?: boolean }
+): LavalinkNode | null {
+  const ordered = getHealthyNodesOrderedFromManager(client.lavalink, {
+    excludeNodeId,
+    forAutocomplete: opts?.forAutocomplete,
+  });
+  return ordered[0] ?? null;
+}
 
-  if (ready.length === 0) return null;
-  ready.sort((a, b) => computeNodeLoadScore(a.node, a.idx) - computeNodeLoadScore(b.node, b.idx));
-  return ready[0].node;
+/**
+ * Safely switches a player to a cleaner/working Lavalink node without throwing if voice data isn't ready yet.
+ */
+export async function switchPlayerNodeSafe(player: Player, targetNode: LavalinkNode): Promise<boolean> {
+  if (!isNodeVoiceReady(targetNode)) return false;
+  if (player.node?.id === targetNode.id) return true;
+
+  const hasVoiceData = Boolean(player.voice?.endpoint && player.voice?.sessionId && player.voice?.token);
+  if (!hasVoiceData || !player.connected) {
+    player.node = targetNode;
+    return true;
+  }
+
+  try {
+    await player.changeNode(targetNode, false);
+    return true;
+  } catch (err) {
+    logger.warn("Lavalink", `changeNode(${player.node?.id} -> ${targetNode.id}) failed; falling back to direct node swap`, err);
+    try {
+      player.node = targetNode;
+      await player.connect();
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }
 
 export function createLavalinkManager(client: DecibelClient): LavalinkManager {
@@ -101,20 +219,25 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
 
   // ===================== NODE EVENTS =====================
 
+  let startupRestoreScheduled = false;
   manager.nodeManager.on("connect", (node) => {
     logger.info("Lavalink", `Node "${node.id}" connected (${node.options.host}:${node.options.port})`);
-    // Restore 24/7 channels as soon as node is connected and Discord is ready
-    if (client.isReady()) {
-      client.stay247.restoreAllOnStartup().catch((e) => logger.error("Stay247", "Startup restore error", e));
+    // Wait briefly so primary nodes (cloud-cratehost / cloud-serenetia) finish their sessionId handshake
+    // before Stay247 selects a node on startup!
+    if (client.isReady() && !startupRestoreScheduled) {
+      startupRestoreScheduled = true;
+      setTimeout(() => {
+        client.stay247.restoreAllOnStartup().catch((e) => logger.error("Stay247", "Startup restore error", e));
+      }, 4500).unref();
     }
   });
 
   manager.nodeManager.on("reconnecting", (node) => {
-    logger.warn("Lavalink", `Node "${node.id}" reconnecting...`);
+    logger.debug("Lavalink", `Node "${node.id}" reconnecting...`);
   });
 
   manager.nodeManager.on("reconnectinprogress", (node) => {
-    logger.info("Lavalink", `Node "${node.id}" reconnect in progress...`);
+    logger.debug("Lavalink", `Node "${node.id}" reconnect in progress...`);
   });
 
   manager.nodeManager.on("disconnect", (node, reason) => {
@@ -219,79 +342,109 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
       }
     }
 
-    // 2. Cloud / Pella mode: try migrating to a cleaner healthy node first, then Deezer/SoundCloud/JioSaavn failover!
+    // 2. Cloud / Kerit mode: probe cleaner alternate nodes first (before switching!), then multi-node/multi-source failover!
     if (env.isRemoteLavalink && track?.info?.title && !alreadyRetried) {
       const req = (track.requester as TrackRequesterData | undefined) || {
         id: client.user?.id || "0",
         username: "Auto-Failover",
       };
 
-      // Stage 2A: If another healthy node is available, switch to it and retry the exact URL!
-      const altNode = pickHealthyNode(client, player.node?.id);
-      if (altNode && playableUri) {
-        try {
-          logger.info("Lavalink", `Switching guild ${player.guildId} from ${player.node?.id} to cleaner node ${altNode.id} to retry "${track.info.title}"`);
-          await player.changeNode(altNode, false);
-          const altRes = await player.search({ query: playableUri }, req, false);
-          const altTrack = altRes?.tracks?.[0];
-          if (altTrack && altTrack.encoded) {
-            altTrack.userData = {
-              ...(altTrack.userData || {}),
-              ...(originalUri ? { originalUri } : {}),
-              ...(userData.displaySource ? { displaySource: String(userData.displaySource) } : {}),
-              cloudFailover: "1",
-            };
-            await player.queue.add(altTrack, 0);
-            if (!player.playing) {
-              await Promise.resolve(player.play()).catch((e: unknown) =>
-                logger.error("Lavalink", "Alt-node failover play() error", e)
-              );
+      const altNodes = getHealthyNodesOrderedFromManager(client.lavalink, { excludeNodeId: player.node?.id });
+
+      // Stage 2A: Try loading the exact URL on an alternate healthy node first
+      const retryUrl = playableUri || (originalUri && /^https?:\/\//i.test(originalUri) ? originalUri : undefined);
+      if (retryUrl && altNodes.length > 0) {
+        for (const altNode of altNodes) {
+          try {
+            const altRes = await altNode.search({ query: retryUrl }, req, false);
+            if (!altRes || !altRes.loadType) {
+              markNodeRateLimited(altNode.id, 180_000);
+              continue;
             }
-            return;
+            const altTrack = altRes.tracks?.[0];
+            if (altTrack && altTrack.encoded) {
+              logger.info(
+                "Lavalink",
+                `Switching guild ${player.guildId} from ${player.node?.id} -> ${altNode.id} to replay "${track.info.title}"`
+              );
+              await switchPlayerNodeSafe(player, altNode);
+              altTrack.userData = {
+                ...(altTrack.userData || {}),
+                ...(originalUri ? { originalUri } : {}),
+                ...(userData.displaySource ? { displaySource: String(userData.displaySource) } : {}),
+                cloudFailover: "1",
+              };
+              await player.queue.add(altTrack, 0);
+              if (!player.playing) {
+                await Promise.resolve(player.play()).catch((e: unknown) =>
+                  logger.error("Lavalink", "Alt-node failover play() error", e)
+                );
+              }
+              return;
+            }
+          } catch (e) {
+            logger.debug("Lavalink", `Alt-node URL retry on ${altNode.id} failed`, e);
           }
-        } catch (e) {
-          logger.debug("Lavalink", `Alt-node retry on ${altNode.id} failed`, e);
         }
       }
 
-      // Stage 2B: Non-YouTube direct source failover (Deezer -> SoundCloud -> JioSaavn)
+      // Stage 2B: Multi-Node + Multi-Source failover (ytmsearch -> ytsearch -> dzsearch -> scsearch -> jssearch)
       const cleanAuthor =
-        track.info.author && !/unknown|topic|vevo/i.test(track.info.author) ? track.info.author : "";
+        track.info.author && !/unknown|topic|vevo|spotify|applemusic/i.test(track.info.author) ? track.info.author : "";
       const cleanTitle = track.info.title
         .replace(/\((?:official|music|lyric|audio|video|hd|hq|4k)[^)]*\)/gi, "")
         .replace(/\[(?:official|music|lyric|audio|video|hd|hq|4k)[^\]]*\]/gi, "")
         .trim();
       const searchQ = cleanAuthor ? `${cleanTitle} ${cleanAuthor}`.trim() : cleanTitle;
+      const failedSource = (track.info.sourceName || "").toLowerCase();
 
-      const enabledSources = player.node?.info?.sourceManagers || [];
-      const fallbackSources: Array<"dzsearch" | "scsearch" | "jssearch"> = [];
-      if (enabledSources.includes("deezer")) fallbackSources.push("dzsearch");
-      if (enabledSources.includes("soundcloud")) fallbackSources.push("scsearch");
-      if (enabledSources.includes("jiosaavn")) fallbackSources.push("jssearch");
+      const candidateNodes = [...altNodes, ...(player.node?.connected ? [player.node] : [])];
+      const searchPlatforms: Array<"ytmsearch" | "ytsearch" | "dzsearch" | "scsearch" | "jssearch"> =
+        failedSource.includes("youtube")
+          ? ["dzsearch", "scsearch", "jssearch", "ytmsearch", "ytsearch"]
+          : ["ytmsearch", "ytsearch", "dzsearch", "scsearch", "jssearch"];
 
-      logger.info("Lavalink", `Attempting Cloud Multi-Source failover (${fallbackSources.join(" -> ")}) for "${searchQ}"`);
-      for (const src of fallbackSources) {
-        try {
-          const res = await player.search({ query: searchQ, source: src }, req, false);
-          const match = res?.tracks?.[0];
-          if (match && match.encoded) {
-            match.userData = {
-              ...(match.userData || {}),
-              ...(originalUri ? { originalUri } : {}),
-              ...(userData.displaySource ? { displaySource: String(userData.displaySource) } : {}),
-              cloudFailover: "1",
-            };
-            await player.queue.add(match, 0);
-            if (!player.playing) {
-              await Promise.resolve(player.play()).catch((e: unknown) =>
-                logger.error("Lavalink", "Cloud failover play() error", e)
-              );
-            }
-            logger.info("Lavalink", `Cloud failover succeeded via ${src}: "${match.info.title}"`);
-            return;
+      logger.info("Lavalink", `Attempting Cloud Multi-Node/Multi-Source failover for "${searchQ}"`);
+      for (const candidateNode of candidateNodes) {
+        if (isNodeRateLimited(candidateNode.id)) continue;
+        const enabledSources = candidateNode.info?.sourceManagers || [];
+        for (const src of searchPlatforms) {
+          // Don't retry the exact same failing YouTube source on the exact same node
+          if (candidateNode.id === player.node?.id && failedSource.includes("youtube") && (src === "ytmsearch" || src === "ytsearch")) {
+            continue;
           }
-        } catch (e) {
-          logger.debug("Lavalink", `Cloud failover source ${src} failed`, e);
+          if (src === "dzsearch" && enabledSources.length > 0 && !enabledSources.includes("deezer")) continue;
+          if (src === "scsearch" && enabledSources.length > 0 && !enabledSources.includes("soundcloud")) continue;
+          if (src === "jssearch" && enabledSources.length > 0 && !enabledSources.includes("jiosaavn")) continue;
+          try {
+            const res = await candidateNode.search({ query: searchQ, source: src }, req, false);
+            if (!res || !res.loadType) {
+              markNodeRateLimited(candidateNode.id, 180_000);
+              break;
+            }
+            const match = res.tracks?.[0];
+            if (match && match.encoded) {
+              if (candidateNode.id !== player.node?.id) {
+                await switchPlayerNodeSafe(player, candidateNode);
+              }
+              match.userData = {
+                ...(match.userData || {}),
+                ...(originalUri ? { originalUri } : {}),
+                ...(userData.displaySource ? { displaySource: String(userData.displaySource) } : {}),
+                cloudFailover: "1",
+              };
+              await player.queue.add(match, 0);
+              if (!player.playing) {
+                await Promise.resolve(player.play()).catch((e: unknown) =>
+                  logger.error("Lavalink", "Cloud failover play() error", e)
+                );
+              }
+              logger.info("Lavalink", `Cloud failover succeeded on ${candidateNode.id} via ${src}: "${match.info.title}"`);
+              return;
+            }
+          } catch (e) {
+            logger.debug("Lavalink", `Cloud failover ${candidateNode.id}/${src} failed`, e);
+          }
         }
       }
     }
@@ -321,12 +474,8 @@ export function createLavalinkManager(client: DecibelClient): LavalinkManager {
     // Auto-recover from audio stalls by moving to a cleaner, lower-CPU node right at the current position!
     const cleaner = pickHealthyNode(client, player.node?.id);
     if (cleaner && player.queue.current) {
-      try {
-        logger.info("Lavalink", `Auto-migrating stuck player ${player.guildId} -> ${cleaner.id}`);
-        await player.changeNode(cleaner, false);
-      } catch (err) {
-        logger.debug("Lavalink", "Auto-migrate on trackStuck failed", err);
-      }
+      logger.info("Lavalink", `Auto-migrating stuck player ${player.guildId} -> ${cleaner.id}`);
+      await switchPlayerNodeSafe(player, cleaner);
     }
   });
 

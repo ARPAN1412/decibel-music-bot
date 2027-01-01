@@ -9,7 +9,7 @@ import {
 import type { SearchPlatform } from "lavalink-client";
 import { COLORS, EMOJI } from "../config/constants.js";
 import { enqueueMusic } from "../music/UniversalResolver.js";
-import { pickHealthyNode } from "../music/LavalinkManager.js";
+import { getHealthyNodesOrderedFromManager, markNodeRateLimited, pickHealthyNode } from "../music/LavalinkManager.js";
 import {
   createAddedTrackEmbed,
   createErrorEmbed,
@@ -60,13 +60,13 @@ const playCommand: CommandModule = {
     }
     const now = Date.now();
     const last = lastAutocompleteByUser.get(interaction.user.id) || 0;
-    if (now - last < 2000) {
+    if (now - last < 2500) {
       await interaction.respond([]).catch(() => {});
       return;
     }
     lastAutocompleteByUser.set(interaction.user.id, now);
     try {
-      const node = pickHealthyNode(client);
+      const node = pickHealthyNode(client, undefined, { forAutocomplete: true });
       if (!node) {
         await interaction.respond([]).catch(() => {});
         return;
@@ -76,6 +76,11 @@ const playCommand: CommandModule = {
         node.search({ query: focused, source: "ytmsearch" }, interaction.user, false),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
       ]);
+      if (res && !res.loadType) {
+        markNodeRateLimited(node.id, 180_000);
+        await interaction.respond([]).catch(() => {});
+        return;
+      }
       const tracks = (res?.tracks || []).slice(0, 6);
       const choices = tracks
         .filter((t) => t.info?.title && t.info?.uri)
@@ -298,16 +303,33 @@ const searchCommand: CommandModule = {
     ),
   async execute(client, interaction) {
     if (!interaction.guildId) return;
-    const node = [...client.lavalink.nodeManager.nodes.values()].find((n) => n.connected);
-    if (!node) {
+    const nodes = getHealthyNodesOrderedFromManager(client.lavalink);
+    if (nodes.length === 0) {
       await interaction.reply({ embeds: [createErrorEmbed("Lavalink audio engine is reconnecting...")], flags: MessageFlags.Ephemeral });
       return;
     }
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const query = interaction.options.getString("query", true);
     const source = (interaction.options.getString("source") || "ytmsearch") as SearchPlatform;
-    const res = await node.search({ query, source }, interaction.user, false);
-    const tracks = (res?.tracks || []).slice(0, 10);
+    const fallbackSources: SearchPlatform[] = [...new Set<SearchPlatform>([source, "ytmsearch", "ytsearch", "dzsearch", "scsearch"])];
+    let tracks: any[] = [];
+    outer: for (const src of fallbackSources) {
+      for (const node of nodes) {
+        try {
+          const res = await node.search({ query, source: src }, interaction.user, false);
+          if (!res || !res.loadType) {
+            markNodeRateLimited(node.id, 180_000);
+            continue;
+          }
+          if (res.tracks?.length) {
+            tracks = res.tracks.slice(0, 10);
+            break outer;
+          }
+        } catch {
+          // try next node/source
+        }
+      }
+    }
     if (tracks.length === 0) {
       await interaction.editReply({ embeds: [createErrorEmbed(`No search results found for **${query}**.`)] });
       return;

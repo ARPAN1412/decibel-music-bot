@@ -6,7 +6,7 @@ import { createWarnEmbed } from "../utils/embeds.js";
 import { logger } from "../utils/logger.js";
 import { countHumanListeners } from "../utils/permissions.js";
 import { enqueueMusic } from "./UniversalResolver.js";
-import { pickHealthyNode } from "./LavalinkManager.js";
+import { isNodeVoiceReady, pickHealthyNode, switchPlayerNodeSafe } from "./LavalinkManager.js";
 import type { DecibelClient } from "../types/bot.js";
 
 export interface Stay247RuntimeStats {
@@ -483,10 +483,8 @@ export class Stay247Manager {
           instaUpdateFiltersFix: false,
         });
       } else {
-        if (!player.node?.connected || !player.node?.info) {
-          await player.changeNode(healthyNode, false).catch(() => {
-            player!.node = healthyNode;
-          });
+        if (!isNodeVoiceReady(player.node)) {
+          await switchPlayerNodeSafe(player, healthyNode);
         }
         if (player.voiceChannelId !== cfg.voiceChannelId) {
           await player.changeVoiceState({ voiceChannelId: cfg.voiceChannelId, selfDeaf: true });

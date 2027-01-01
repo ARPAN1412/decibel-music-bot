@@ -9,6 +9,7 @@ import {
   computeNodeLoadScore,
   isNodeRateLimited,
   markNodeRateLimited,
+  switchPlayerNodeSafe,
 } from "../src/music/LavalinkManager.js";
 import { classifyInput, normalizeQueryInput, UniversalResolver } from "../src/music/UniversalResolver.js";
 import { StreamProxyServer } from "../src/music/StreamProxyServer.js";
@@ -326,4 +327,55 @@ test("HealthHttpServer responds 200 OK on /health and HEAD / without exposing se
   } finally {
     await srv.stop();
   }
+});
+
+test("Primary Cratehost stays preferred over Marian (lavalinkLoad=0) and switchPlayerNodeSafe never hangs on stalled nodes", async () => {
+  const cratehost: any = {
+    id: "cloud-cratehost",
+    connected: true,
+    sessionId: "sess-c",
+    info: { sourceManagers: ["youtube", "spotify"] },
+    stats: { cpu: { systemLoad: 0.27, lavalinkLoad: 0.24 }, playingPlayers: 18, players: 200 },
+    async updatePlayer() {
+      return { ok: true };
+    },
+  };
+  const marian: any = {
+    id: "cloud-serenetia",
+    connected: true,
+    sessionId: "sess-s",
+    info: { sourceManagers: ["youtube", "spotify"] },
+    stats: { cpu: { systemLoad: 0.11, lavalinkLoad: 0 }, playingPlayers: 47, players: 600 },
+    // Simulate hung/503 old node whose destroyPlayer never resolves
+    destroyPlayer() {
+      return new Promise(() => {});
+    },
+  };
+
+  assert.ok(
+    computeNodeLoadScore(cratehost, 0) < computeNodeLoadScore(marian, 1),
+    "Cratehost (index 0) must outrank Marian (index 1, lavalinkLoad=0)"
+  );
+
+  let voiceSynced = false;
+  cratehost.updatePlayer = async () => {
+    voiceSynced = true;
+    return { ok: true };
+  };
+
+  const fakePlayer: any = {
+    guildId: "g-test",
+    node: marian,
+    voice: { token: "t", endpoint: "ep", sessionId: "vs", channelId: "vc" },
+    async connect() {},
+  };
+
+  const t0 = Date.now();
+  const ok = await switchPlayerNodeSafe(fakePlayer, cratehost);
+  const elapsed = Date.now() - t0;
+
+  assert.equal(ok, true);
+  assert.equal(fakePlayer.node.id, "cloud-cratehost");
+  assert.equal(voiceSynced, true);
+  assert.ok(elapsed < 4000, `switchPlayerNodeSafe should cap hung DELETE at ~1.5s, took ${elapsed}ms`);
 });

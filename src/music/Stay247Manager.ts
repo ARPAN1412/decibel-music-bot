@@ -379,14 +379,16 @@ export class Stay247Manager {
       const meVcId = guild.members.me?.voice.channelId;
       const player = this.client.lavalink.getPlayer(cfg.guildId);
 
-      const needsRejoin =
-        !meVcId ||
-        !player ||
-        !player.connected ||
-        (cfg.lockChannel && meVcId !== cfg.voiceChannelId);
+      // Never disrupt an actively playing song unless Discord actually disconnected/moved the bot!
+      const inTargetVc = Boolean(meVcId && (!cfg.lockChannel || meVcId === cfg.voiceChannelId));
+      const nodeHealthy = Boolean(player && isNodeVoiceReady(player.node));
+
+      // NOTE: Do NOT check `!player.connected` when Discord already shows the bot seated in the target VC —
+      // some Lavalink nodes (e.g. Rust Marian) leave player.connected=false while idle, which caused 30s rejoin loops!
+      const needsRejoin = !inTargetVc || !player || !nodeHealthy;
 
       if (needsRejoin && !this.retryTimers.has(cfg.guildId)) {
-        logger.info("Stay247", `Watchdog detected dropped VC in guild ${cfg.guildId}; rejoining...`);
+        logger.info("Stay247", `Watchdog detected dropped VC/node in guild ${cfg.guildId} (inTargetVc=${inTargetVc}, nodeHealthy=${nodeHealthy}); rejoining...`);
         await this.ensureConnected(cfg, "watchdog").catch((err) => {
           logger.warn("Stay247", `Watchdog rejoin failed for ${cfg.guildId}`, err);
           this.scheduleReconnect(cfg, "watchdog_retry");
@@ -510,6 +512,21 @@ export class Stay247Manager {
       stats.suspendedReason = null;
 
       logger.info("Stay247", `Connected & locked 24/7 VC ${cfg.voiceChannelId} in guild ${cfg.guildId} (${reason})`);
+
+      // If a track was actively playing before an unexpected VC drop, resume it from where it left off!
+      if (
+        (reason === "kicked_or_disconnected" || reason === "watchdog" || reason === "node_reconnect") &&
+        player.queue.current &&
+        !player.playing &&
+        !player.paused
+      ) {
+        const cur = player.queue.current;
+        const resumePos = !cur.info.isStream && cur.info.isSeekable ? Math.max(0, player.position || 0) : 0;
+        logger.info("Stay247", `Resuming interrupted track "${cur.info.title}" at ${Math.round(resumePos / 1000)}s after ${reason}`);
+        await Promise.resolve(
+          player.play({ clientTrack: cur, ...(resumePos > 0 ? { position: resumePos } : {}), noReplace: false })
+        ).catch((err: unknown) => logger.warn("Stay247", "Failed resuming interrupted track after rejoin", err));
+      }
 
       // On startup/reconnect, if idle radio mode is configured and nothing is playing, resume radio
       if ((reason === "startup" || reason === "node_reconnect") && !player.playing && !player.paused) {

@@ -7,6 +7,7 @@ import {
   handleSelectMenuInteraction,
 } from "../interactions/controllerInteractions.js";
 import { enqueueMusic } from "../music/UniversalResolver.js";
+import { markNodeRateLimited } from "../music/LavalinkManager.js";
 import { createErrorEmbed, createSuccessEmbed } from "../utils/embeds.js";
 import { checkUserVoice } from "../utils/permissions.js";
 import { logger } from "../utils/logger.js";
@@ -103,9 +104,18 @@ export function registerDiscordEvents(client: DecibelClient): void {
         logger.warn("Interaction", `Interaction expired or already acknowledged (code ${apiCode})`);
         return;
       }
+      const errMsg = err instanceof Error ? err.message : "Unexpected error";
+      if (/aborted due to timeout|timeout/i.test(errMsg) && interaction.guildId) {
+        const guildPlayer = client.lavalink.getPlayer(interaction.guildId);
+        if (guildPlayer?.node?.id) {
+          markNodeRateLimited(guildPlayer.node.id, 180_000);
+        }
+      }
       logger.error("Interaction", "Unhandled interaction error", err);
       const errEmbed = createErrorEmbed(
-        `Something went wrong: \`${err instanceof Error ? err.message.slice(0, 180) : "Unexpected error"}\``
+        /aborted due to timeout|timeout/i.test(errMsg)
+          ? "Audio node timed out — I've marked it degraded and switched routing to the backup node. Please try once more (or run `/fix`)."
+          : `Something went wrong: \`${errMsg.slice(0, 180)}\``
       );
       if (interaction.isRepliable()) {
         if (interaction.deferred || interaction.replied) {

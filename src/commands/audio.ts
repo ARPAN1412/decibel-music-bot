@@ -2,7 +2,7 @@ import { EmbedBuilder, GuildMember, MessageFlags, SlashCommandBuilder } from "di
 import type { EQBand } from "lavalink-client";
 import { COLORS, EMOJI, RADIO_STATIONS } from "../config/constants.js";
 import { applyFilterPreset, FILTER_PRESETS } from "../music/FilterPresets.js";
-import { pickHealthyNode, switchPlayerNodeSafe } from "../music/LavalinkManager.js";
+import { pickHealthyNode, resolveTrackFreshOnNode, switchPlayerNodeSafe } from "../music/LavalinkManager.js";
 import { enqueueMusic } from "../music/UniversalResolver.js";
 import { createErrorEmbed, createInfoEmbed, createSuccessEmbed } from "../utils/embeds.js";
 import { truncate } from "../utils/format.js";
@@ -320,15 +320,36 @@ const fixAudioCommand: CommandModule = {
     await applyFilterPreset(player, "clear");
     await player.setVolume(100);
 
-    // 2. Migrate to the cleanest, lowest-CPU healthy Lavalink node
+    // 2. Migrate to the cleanest, lowest-CPU healthy Lavalink node (and smoothly resume active track at current timestamp!)
     const prevNodeId = player.node?.id || "unknown";
     const bestNode = pickHealthyNode(client);
+    const currentTrack = player.queue.current;
+    const resumePos =
+      currentTrack && !currentTrack.info.isStream && currentTrack.info.isSeekable ? Math.max(0, player.position || 0) : 0;
+    const wasPaused = player.paused;
+
     let movedMsg = `Staying on cleanest node \`${prevNodeId}\``;
     if (bestNode && bestNode.id !== prevNodeId) {
       const switched = await switchPlayerNodeSafe(player, bestNode);
-      movedMsg = switched
-        ? `Switched audio node \`${prevNodeId}\` → \`${bestNode.id}\``
-        : `Refreshed on node \`${prevNodeId}\``;
+      if (switched) {
+        movedMsg = `Switched audio node \`${prevNodeId}\` → \`${bestNode.id}\``;
+        if (currentTrack) {
+          const req = (currentTrack.requester as any) || { id: interaction.user.id, username: interaction.user.username };
+          const fresh = await resolveTrackFreshOnNode(bestNode, currentTrack, req);
+          if (fresh) {
+            await player
+              .play({
+                clientTrack: fresh,
+                ...(resumePos > 0 ? { position: resumePos } : {}),
+                noReplace: false,
+                paused: wasPaused,
+              })
+              .catch(() => {});
+          }
+        }
+      } else {
+        movedMsg = `Refreshed on node \`${prevNodeId}\``;
+      }
     }
 
     const activeNode = player.node;

@@ -12,6 +12,7 @@ import {
   isNodeVoiceReady,
   markNodeRateLimited,
   pickHealthyNode,
+  resolveTrackFreshOnNode,
   switchPlayerNodeSafe,
 } from "./LavalinkManager.js";
 import type { StreamProxyServer } from "./StreamProxyServer.js";
@@ -905,13 +906,65 @@ export async function enqueueMusic(client: DecibelClient, opts: EnqueueOptions):
       await client.controller.refresh(opts.guildId);
     }
   } catch (err) {
-    logger.error("UniversalResolver", `Failed starting playback in guild ${opts.guildId}`, err);
-    return {
-      ok: false,
-      message: `Found the track metadata, but playback could not start: \`${err instanceof Error ? err.message.slice(0, 160) : String(err)}\``,
-      result: res,
-      player,
-    };
+    const failedNodeId = player.node?.id || "unknown";
+    const errText = err instanceof Error ? err.message : String(err);
+    logger.warn(
+      "UniversalResolver",
+      `Initial playback start failed on ${failedNodeId} in guild ${opts.guildId} (${errText}); attempting automatic node failover...`
+    );
+    if (player.node?.id) {
+      markNodeRateLimited(player.node.id, 180_000);
+    }
+
+    // Automatic playback-start recovery: migrate non-blockingly to a healthy backup node (or reconnect),
+    // re-resolve track #1 natively on that node, and start playback immediately so the user NEVER sees a timeout error!
+    const recoveryNodes = [
+      ...getHealthyNodesOrderedFromManager(client.lavalink, { excludeNodeId: player.node?.id }),
+      ...(isNodeVoiceReady(player.node) ? [player.node] : []),
+    ];
+
+    let recovered = false;
+    const firstCandidate = toAdd[0];
+    for (const targetNode of recoveryNodes) {
+      try {
+        if (targetNode.id !== player.node?.id) {
+          await switchPlayerNodeSafe(player, targetNode);
+        } else {
+          await player.connect().catch(() => {});
+        }
+        const freshFirst = firstCandidate
+          ? await resolveTrackFreshOnNode(targetNode, firstCandidate, opts.requester)
+          : null;
+        if (freshFirst) {
+          if (firstCandidate.info?.title) freshFirst.info.title = firstCandidate.info.title;
+          if (firstCandidate.info?.author) freshFirst.info.author = firstCandidate.info.author;
+          if (firstCandidate.info?.artworkUrl) freshFirst.info.artworkUrl = firstCandidate.info.artworkUrl;
+          // Remove the stale duplicate from the head of the queue if player.play() hadn't shifted it yet
+          if (player.queue.tracks[0]?.info?.title === firstCandidate.info?.title) {
+            await player.queue.splice(0, 1).catch(() => {});
+          }
+          await player.play({ clientTrack: freshFirst, noReplace: false });
+          toAdd[0] = freshFirst;
+          startedImmediately = true;
+          recovered = true;
+          logger.info("UniversalResolver", `Playback start recovered automatically on ${targetNode.id} for "${freshFirst.info.title}"`);
+          break;
+        }
+      } catch (retryErr) {
+        logger.warn("UniversalResolver", `Playback failover attempt failed on ${targetNode.id}`, retryErr);
+        markNodeRateLimited(targetNode.id, 180_000);
+      }
+    }
+
+    if (!recovered) {
+      logger.error("UniversalResolver", `Failed starting playback in guild ${opts.guildId} after failover`, err);
+      return {
+        ok: false,
+        message: `Found the track metadata, but playback could not start: \`${errText.slice(0, 160)}\``,
+        result: res,
+        player,
+      };
+    }
   }
 
   return {
